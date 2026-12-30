@@ -1,0 +1,84 @@
+# Render Blueprint for Folio — Personal Cloud Book Reader
+# Deploy: Connect this repository in Render Dashboard -> Blueprints -> New Blueprint Instance.
+# Documentation: https://docs.render.com/blueprint-spec
+
+databases:
+  - name: bookreader-db
+    plan: free
+    databaseName: bookreader
+    user: bookreader
+
+services:
+  # Go Backend REST API + HTTP Range PDF Streaming Proxy
+  - type: web
+    name: bookreader-api
+    runtime: go
+    rootDir: backend
+    plan: free
+    region: oregon
+    buildCommand: go build -o server ./cmd/server
+    startCommand: ./server
+    healthCheckPath: /healthz
+    envVars:
+      - key: ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bookreader-db
+          property: connectionString
+      # Auto-generated 32-byte key (base64 encoded) used to encrypt OAuth tokens at rest (AES-256-GCM)
+      - key: TOKEN_ENCRYPTION_KEY
+        generateValue: true
+      # Cross-origin cookie settings required when frontend & backend live on separate *.onrender.com subdomains.
+      # If you attach a custom same-site domain later (e.g. app.example.com + api.example.com), set COOKIE_SAMESITE=lax.
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      # Set these in Render Dashboard after Blueprint creation:
+      - key: FRONTEND_URL
+        sync: false
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: BACKEND_URL
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URL
+        sync: false
+
+  # React + TypeScript + Vite Static Site (PWA)
+  - type: web
+    name: bookreader-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /sw.js
+        name: Cache-Control
+        value: no-cache
+      - path: /manifest.webmanifest
+        name: Cache-Control
+        value: no-cache
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      # Set to your deployed Go backend URL (e.g. https://bookreader-api.onrender.com)
+      - key: VITE_API_BASE_URL
+        sync: false

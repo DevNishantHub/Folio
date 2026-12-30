@@ -1,0 +1,29 @@
+# Environment
+.env
+.env.local
+.env.*.local
+*.env
+
+# Go
+backend/bin/
+backend/server
+backend/server.exe
+*.test
+*.out
+coverage.txt
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local temp data
+tmp/
+*.log
