@@ -13,6 +13,8 @@ import {
   Minus,
   PanelLeft,
   Plus,
+  RotateCcw,
+  RotateCw,
   Rows3,
   SlidersHorizontal,
   Square,
@@ -77,6 +79,16 @@ export function ReaderPage({
   const [initialPageApplied, setInitialPageApplied] = useState(false);
   const [fitMode, setFitMode] = useState<FitMode>('width');
   const [zoom, setZoom] = useState(1);
+  const [rotation, setRotation] = useState<number>(() => {
+    if (!bookId) return 0;
+    try {
+      const saved = Number(localStorage.getItem(`folio_rot_${bookId}`));
+      if (saved === 90 || saved === 180 || saved === 270) return saved;
+    } catch {
+      // ignore
+    }
+    return 0;
+  });
   const [layout, setLayout] = useState<ReaderLayout>(() => {
     try {
       const saved = localStorage.getItem(LAYOUT_KEY);
@@ -153,6 +165,34 @@ export function ReaderPage({
   });
 
   const effectiveLayout: ReaderLayout = isNarrow && layout === 'spread' ? 'single' : layout;
+
+  useEffect(() => {
+    if (!bookId) return;
+    try {
+      const saved = Number(localStorage.getItem(`folio_rot_${bookId}`));
+      setRotation(saved === 90 || saved === 180 || saved === 270 ? saved : 0);
+    } catch {
+      setRotation(0);
+    }
+  }, [bookId]);
+
+  const rotateBy = useCallback(
+    (delta: number) => {
+      setRotation((prev) => {
+        const next = (((prev + delta) % 360) + 360) % 360;
+        if (bookId) {
+          try {
+            if (next === 0) localStorage.removeItem(`folio_rot_${bookId}`);
+            else localStorage.setItem(`folio_rot_${bookId}`, String(next));
+          } catch {
+            // ignore
+          }
+        }
+        return next;
+      });
+    },
+    [bookId]
+  );
 
   useEffect(() => {
     try {
@@ -549,6 +589,10 @@ export function ReaderPage({
           e.preventDefault();
           setSidebarOpen((v) => !v);
           break;
+        case 'r':
+          e.preventDefault();
+          rotateBy(e.shiftKey ? -90 : 90);
+          break;
         case 'Escape':
           if (displayOpen) setDisplayOpen(false);
           else if (pageInputOpen) setPageInputOpen(false);
@@ -559,7 +603,7 @@ export function ReaderPage({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepPage, toggleBookmark, toggleFullscreen, displayOpen, pageInputOpen, sidebarOpen, toolbarVisible]);
+  }, [stepPage, toggleBookmark, toggleFullscreen, rotateBy, displayOpen, pageInputOpen, sidebarOpen, toolbarVisible]);
 
   const handlePageSize = useCallback((p: number, w: number, h: number) => {
     if (w > 0 && h > 0) {
@@ -571,7 +615,15 @@ export function ReaderPage({
     }
   }, []);
 
-  const currentRatio = pageRatios[currentPage] ?? defaultRatioRef.current;
+  const isQuarterTurn = rotation === 90 || rotation === 270;
+  const effectiveRatio = useCallback(
+    (p: number) => {
+      const natural = pageRatios[p] ?? defaultRatioRef.current;
+      return isQuarterTurn ? 1 / Math.max(0.2, natural) : natural;
+    },
+    [pageRatios, isQuarterTurn]
+  );
+  const currentRatio = effectiveRatio(currentPage);
 
   const baseFitWidth = useMemo(() => {
     const padX = isNarrow ? 24 : 64;
@@ -987,8 +1039,18 @@ export function ReaderPage({
             <div className="flex items-center gap-0.5 shrink-0" ref={displayMenuRef}>
               <button
                 type="button"
+                onClick={() => rotateBy(90)}
+                className="btn-icon min-w-[42px] min-h-[44px]"
+                aria-label={`Rotate page sideways (currently ${rotation} degrees)`}
+                title="Rotate 90° (R)"
+              >
+                <RotateCw className="w-[17px] h-[17px]" strokeWidth={1.7} />
+              </button>
+
+              <button
+                type="button"
                 onClick={toggleBookmark}
-                className="btn-icon min-w-[44px] min-h-[44px]"
+                className="btn-icon min-w-[42px] min-h-[44px]"
                 aria-label={currentBookmark ? 'Remove bookmark' : 'Bookmark page'}
                 title="Bookmark (B)"
               >
@@ -1181,6 +1243,49 @@ export function ReaderPage({
                     </div>
                   </div>
 
+                  {/* Orientation / Rotation */}
+                  <div className="space-y-2 pt-3 border-t border-border">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase tracking-widest text-fg-muted">
+                        Rotation
+                      </span>
+                      <span className="text-[11px] text-fg-secondary tabular-nums">
+                        {rotation}°
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => rotateBy(-90)}
+                        className="btn-secondary min-h-[38px] py-0 px-2 text-xs gap-1"
+                        aria-label="Rotate left 90 degrees"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Left
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rotateBy(-rotation)}
+                        className={`min-h-[38px] text-[11px] border rounded-sm px-2 ${
+                          rotation === 0
+                            ? 'border-border-strong text-fg font-medium'
+                            : 'border-border text-fg-secondary hover:border-border-strong'
+                        }`}
+                      >
+                        Reset
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rotateBy(90)}
+                        className="btn-secondary min-h-[38px] py-0 px-2 text-xs gap-1"
+                        aria-label="Rotate right 90 degrees"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                        Right
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Fullscreen */}
                   {canFullscreen && (
                     <button
@@ -1267,7 +1372,8 @@ export function ReaderPage({
                     doc={doc}
                     pageNumber={p}
                     targetWidth={computedPageWidth}
-                    aspectRatio={pageRatios[p] ?? defaultRatioRef.current}
+                    aspectRatio={effectiveRatio(p)}
+                    rotationOffset={rotation}
                     active={visiblePages.has(p) || Math.abs(p - currentPage) <= 1}
                     onPageSize={handlePageSize}
                     className="book-cover-frame"
@@ -1286,7 +1392,8 @@ export function ReaderPage({
                   doc={doc}
                   pageNumber={p}
                   targetWidth={computedPageWidth}
-                  aspectRatio={pageRatios[p] ?? defaultRatioRef.current}
+                  aspectRatio={effectiveRatio(p)}
+                  rotationOffset={rotation}
                   active
                   onPageSize={handlePageSize}
                   className="book-cover-frame"

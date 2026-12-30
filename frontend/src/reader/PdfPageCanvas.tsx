@@ -24,7 +24,8 @@ interface PdfPageCanvasProps {
   doc: PDFDocumentProxy;
   pageNumber: number;
   targetWidth: number;
-  aspectRatio: number; // width / height
+  aspectRatio: number; // width / height (already accounting for rotationOffset!)
+  rotationOffset?: number; // additional rotation in degrees: 0 | 90 | 180 | 270
   active: boolean; // When false, releases canvas backing memory!
   onPageSize?: (pageNumber: number, width: number, height: number) => void;
   className?: string;
@@ -44,6 +45,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   pageNumber,
   targetWidth,
   aspectRatio,
+  rotationOffset = 0,
   active,
   onPageSize,
   className = '',
@@ -51,10 +53,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hasBitmapRef = useRef(false);
   const lastRenderedWidthRef = useRef(0);
+  const lastRenderedRotationRef = useRef(0);
   const [hasBitmap, setHasBitmap] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
 
+  const normalizedRot = ((rotationOffset % 360) + 360) % 360;
   const safeWidth = Math.max(120, Math.floor(targetWidth));
   const safeHeight = Math.max(120, Math.round(safeWidth / Math.max(0.2, aspectRatio)));
 
@@ -66,6 +70,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         releaseCanvas(visibleCanvas);
         hasBitmapRef.current = false;
         lastRenderedWidthRef.current = 0;
+        lastRenderedRotationRef.current = 0;
         setHasBitmap(false);
       }
       return;
@@ -75,6 +80,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     if (
       hasBitmapRef.current &&
       retryKey === 0 &&
+      lastRenderedRotationRef.current === normalizedRot &&
       Math.abs(lastRenderedWidthRef.current - safeWidth) < 4
     ) {
       return;
@@ -85,8 +91,10 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     let scratchCanvas: HTMLCanvasElement | null = null;
     let timerId: number | null = null;
 
-    // Immediate first paint when no bitmap exists yet; debounce subsequent zoom/resize updates.
-    const delay = hasBitmapRef.current ? RENDER_DEBOUNCE_MS : 0;
+    // Immediate paint on first load or rotation change; debounce rapid zoom/resize updates.
+    const delay = hasBitmapRef.current && lastRenderedRotationRef.current === normalizedRot
+      ? RENDER_DEBOUNCE_MS
+      : 0;
 
     const run = async () => {
       setFailed(false);
@@ -94,8 +102,12 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         const loadedPage = await doc.getPage(pageNumber);
         if (cancelled) return;
 
-        const baseViewport = loadedPage.getViewport({ scale: 1 });
-        onPageSize?.(pageNumber, baseViewport.width, baseViewport.height);
+        // Report natural unrotated dimensions so parent can apply any rotation cleanly.
+        const naturalViewport = loadedPage.getViewport({ scale: 1 });
+        onPageSize?.(pageNumber, naturalViewport.width, naturalViewport.height);
+
+        const targetRotation = (loadedPage.rotate + normalizedRot) % 360;
+        const baseViewport = loadedPage.getViewport({ scale: 1, rotation: targetRotation });
 
         const cssScale = safeWidth / Math.max(1, baseViewport.width);
         const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -123,7 +135,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         outW = Math.max(1, outW);
         outH = Math.max(1, outH);
 
-        const viewport = loadedPage.getViewport({ scale: renderScale });
+        const viewport = loadedPage.getViewport({ scale: renderScale, rotation: targetRotation });
 
         scratchCanvas = document.createElement('canvas');
         scratchCanvas.width = outW;
@@ -152,6 +164,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           }
           hasBitmapRef.current = true;
           lastRenderedWidthRef.current = safeWidth;
+          lastRenderedRotationRef.current = normalizedRot;
           setHasBitmap(true);
         }
       } catch (err) {
@@ -190,7 +203,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       releaseCanvas(scratchCanvas);
       scratchCanvas = null;
     };
-  }, [doc, pageNumber, safeWidth, active, retryKey, onPageSize]);
+  }, [doc, pageNumber, safeWidth, normalizedRot, active, retryKey, onPageSize]);
 
   // Ensure backing store memory is freed cleanly when component unmounts.
   useEffect(() => {
