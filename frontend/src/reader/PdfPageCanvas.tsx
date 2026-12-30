@@ -2,22 +2,42 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import { isCancelledRenderError } from './pdfEngine';
 
+// Stay safely under iOS Safari's 16,777,216 px (4096x4096) hard canvas cap so
+// zooming in on Retina phones never blanks out or crashes the WebKit tab.
+const MAX_CANVAS_PIXELS = 12_582_912; // ~12 MP
+const MAX_CANVAS_DIMENSION = 4096;
+const RENDER_DEBOUNCE_MS = 140;
+
+function releaseCanvas(canvas: HTMLCanvasElement | null) {
+  if (!canvas) return;
+  canvas.width = 1;
+  canvas.height = 1;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 1, 1);
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 interface PdfPageCanvasProps {
   doc: PDFDocumentProxy;
   pageNumber: number;
   targetWidth: number;
-  aspectRatio: number; // width / height fallback before page loads
+  aspectRatio: number; // width / height
   active: boolean; // When false, releases canvas backing memory!
   onPageSize?: (pageNumber: number, width: number, height: number) => void;
   className?: string;
 }
 
 /**
- * Renders a single PDF page onto a <canvas> with strict lifecycle management:
- * - Cancels obsolete render tasks when zooming/scrolling rapidly.
- * - Caps devicePixelRatio to keep mobile memory footprint low.
- * - Releases canvas memory (width=0, height=0) when off-screen in continuous mode.
- * - Displays an unobtrusive retry state if rendering fails.
+ * Flicker-free, double-buffered PDF page renderer optimized for mobile:
+ * - Never clears the visible canvas before the replacement bitmap finishes drawing.
+ * - Renders to a detached offscreen scratch canvas after a short debounce, then swaps
+ *   atomically via a single drawImage() call and frees the scratch buffer immediately.
+ * - Enforces iOS Safari max canvas dimension & area limits (falls back cleanly to CSS
+ *   upscaling of the sharp 12 MP bitmap instead of producing a blank white page).
+ * - Uses explicit fixed width/height to prevent layout shifts during scrolling or zoom.
  */
 export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   doc,
@@ -29,75 +49,137 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   className = '',
 }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const [rendered, setRendered] = useState(false);
+  const hasBitmapRef = useRef(false);
+  const lastRenderedWidthRef = useRef(0);
+  const [hasBitmap, setHasBitmap] = useState(false);
   const [failed, setFailed] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
 
   const safeWidth = Math.max(120, Math.floor(targetWidth));
-  const estimatedHeight = Math.max(120, Math.round(safeWidth / Math.max(0.2, aspectRatio)));
+  const safeHeight = Math.max(120, Math.round(safeWidth / Math.max(0.2, aspectRatio)));
 
   useEffect(() => {
-    const canvas = canvasRef.current;
+    const visibleCanvas = canvasRef.current;
+
     if (!active) {
-      if (canvas) {
-        canvas.width = 0;
-        canvas.height = 0;
+      if (hasBitmapRef.current) {
+        releaseCanvas(visibleCanvas);
+        hasBitmapRef.current = false;
+        lastRenderedWidthRef.current = 0;
+        setHasBitmap(false);
       }
-      setRendered(false);
+      return;
+    }
+
+    // Avoid redundant re-renders for tiny 1-2px fluctuations (e.g. mobile URL bar jitter).
+    if (
+      hasBitmapRef.current &&
+      retryKey === 0 &&
+      Math.abs(lastRenderedWidthRef.current - safeWidth) < 4
+    ) {
       return;
     }
 
     let cancelled = false;
     let renderTask: RenderTask | null = null;
-    let loadedPage: Awaited<ReturnType<PDFDocumentProxy['getPage']>> | null = null;
+    let scratchCanvas: HTMLCanvasElement | null = null;
+    let timerId: number | null = null;
+
+    // Immediate first paint when no bitmap exists yet; debounce subsequent zoom/resize updates.
+    const delay = hasBitmapRef.current ? RENDER_DEBOUNCE_MS : 0;
 
     const run = async () => {
       setFailed(false);
       try {
-        loadedPage = await doc.getPage(pageNumber);
+        const loadedPage = await doc.getPage(pageNumber);
         if (cancelled) return;
 
         const baseViewport = loadedPage.getViewport({ scale: 1 });
         onPageSize?.(pageNumber, baseViewport.width, baseViewport.height);
 
         const cssScale = safeWidth / Math.max(1, baseViewport.width);
-        // Cap pixel ratio at 2 to prevent huge canvas memory spikes on high-DPI phones.
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const viewport = loadedPage.getViewport({ scale: cssScale * dpr });
+        const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
 
-        const targetCanvas = canvasRef.current;
-        if (!targetCanvas || cancelled) return;
+        // Compute target bitmap dimensions clamped to WebKit/iOS safe ceilings.
+        let renderScale = cssScale * rawDpr;
+        let outW = Math.floor(baseViewport.width * renderScale);
+        let outH = Math.floor(baseViewport.height * renderScale);
 
-        targetCanvas.width = Math.max(1, Math.floor(viewport.width));
-        targetCanvas.height = Math.max(1, Math.floor(viewport.height));
-        targetCanvas.style.width = `${safeWidth}px`;
-        targetCanvas.style.height = `${Math.round(baseViewport.height * cssScale)}px`;
+        const area = outW * outH;
+        if (area > MAX_CANVAS_PIXELS) {
+          const factor = Math.sqrt(MAX_CANVAS_PIXELS / area);
+          renderScale *= factor;
+          outW = Math.floor(baseViewport.width * renderScale);
+          outH = Math.floor(baseViewport.height * renderScale);
+        }
+        const maxSide = Math.max(outW, outH);
+        if (maxSide > MAX_CANVAS_DIMENSION) {
+          const factor = MAX_CANVAS_DIMENSION / maxSide;
+          renderScale *= factor;
+          outW = Math.floor(baseViewport.width * renderScale);
+          outH = Math.floor(baseViewport.height * renderScale);
+        }
 
-        const ctx = targetCanvas.getContext('2d', { alpha: false });
-        if (!ctx) return;
+        outW = Math.max(1, outW);
+        outH = Math.max(1, outH);
 
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, targetCanvas.width, targetCanvas.height);
+        const viewport = loadedPage.getViewport({ scale: renderScale });
 
-        renderTask = loadedPage.render({ canvasContext: ctx, viewport });
+        scratchCanvas = document.createElement('canvas');
+        scratchCanvas.width = outW;
+        scratchCanvas.height = outH;
+        const sCtx = scratchCanvas.getContext('2d', { alpha: false });
+        if (!sCtx) {
+          throw new Error('Could not initialize offscreen canvas context');
+        }
+
+        sCtx.fillStyle = '#FFFFFF';
+        sCtx.fillRect(0, 0, outW, outH);
+
+        renderTask = loadedPage.render({ canvasContext: sCtx, viewport });
         await renderTask.promise;
 
-        if (!cancelled) {
-          setRendered(true);
+        if (cancelled) return;
+
+        // Atomic single-frame swap onto the persistent visible canvas (zero flash!).
+        const target = canvasRef.current;
+        if (target && scratchCanvas) {
+          target.width = outW;
+          target.height = outH;
+          const vCtx = target.getContext('2d', { alpha: false });
+          if (vCtx) {
+            vCtx.drawImage(scratchCanvas, 0, 0);
+          }
+          hasBitmapRef.current = true;
+          lastRenderedWidthRef.current = safeWidth;
+          setHasBitmap(true);
         }
       } catch (err) {
         if (!cancelled && !isCancelledRenderError(err)) {
-          setFailed(true);
+          // Only show the error overlay if we have no usable bitmap to display.
+          if (!hasBitmapRef.current) {
+            setFailed(true);
+          }
         }
       } finally {
-        loadedPage?.cleanup();
+        releaseCanvas(scratchCanvas);
+        scratchCanvas = null;
       }
     };
 
-    run();
+    if (delay > 0) {
+      timerId = window.setTimeout(() => {
+        if (!cancelled) void run();
+      }, delay);
+    } else {
+      void run();
+    }
 
     return () => {
       cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
       if (renderTask) {
         try {
           renderTask.cancel();
@@ -105,22 +187,38 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           // ignore
         }
       }
+      releaseCanvas(scratchCanvas);
+      scratchCanvas = null;
     };
   }, [doc, pageNumber, safeWidth, active, retryKey, onPageSize]);
 
+  // Ensure backing store memory is freed cleanly when component unmounts.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    return () => {
+      releaseCanvas(canvas);
+      hasBitmapRef.current = false;
+    };
+  }, []);
+
   return (
     <div
-      className={`relative bg-white shrink-0 select-none ${className}`}
+      className={`relative bg-white shrink-0 select-none overflow-hidden ${className}`}
       style={{
         width: `${safeWidth}px`,
-        minHeight: rendered ? undefined : `${estimatedHeight}px`,
+        height: `${safeHeight}px`,
       }}
     >
-      <canvas ref={canvasRef} className="pdf-canvas" />
+      {/* Always scaled to fill the page box seamlessly so old pixels stay visible during zoom */}
+      <canvas
+        ref={canvasRef}
+        className="pdf-canvas w-full h-full"
+        style={{ opacity: hasBitmap ? 1 : 0 }}
+      />
 
-      {!rendered && !failed && (
+      {!hasBitmap && !failed && (
         <div
-          className="absolute inset-0 flex items-center justify-center bg-surface text-[11px] text-fg-muted border border-border"
+          className="absolute inset-0 flex items-center justify-center bg-surface text-[11px] text-fg-muted"
           aria-hidden="true"
         >
           {active ? `Page ${pageNumber}` : ''}
@@ -128,7 +226,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       )}
 
       {failed && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface border border-border p-4 text-center">
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface p-4 text-center">
           <span className="text-xs text-fg-secondary">Failed to render page {pageNumber}</span>
           <button
             type="button"
@@ -136,7 +234,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
               e.stopPropagation();
               setRetryKey((k) => k + 1);
             }}
-            className="btn-secondary text-xs px-3 py-1.5 min-h-[34px]"
+            className="btn-secondary text-xs px-3 py-1.5 min-h-[36px]"
           >
             Retry
           </button>
