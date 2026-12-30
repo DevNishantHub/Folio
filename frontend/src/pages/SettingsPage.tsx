@@ -77,20 +77,36 @@ export function SettingsPage({
           })}
         </div>
 
-        <label className="flex items-center justify-between gap-4 border border-border px-4 py-3 cursor-pointer">
-          <div>
-            <div className="text-sm text-fg">Invert PDF pages in dark theme</div>
-            <div className="text-xs text-fg-secondary">
+        <div className="flex items-center justify-between gap-4 border border-border px-4 py-3.5 rounded-sm">
+          <div className="min-w-0">
+            <div id="invert-pdf-label" className="text-sm text-fg">
+              Invert PDF pages in dark theme
+            </div>
+            <div className="text-xs text-fg-secondary mt-0.5">
               Applies grayscale inversion to PDF pages when using Dark theme.
             </div>
           </div>
-          <input
-            type="checkbox"
-            checked={invertPdfInDark}
-            onChange={onToggleInvertPdf}
-            className="w-4 h-4 accent-black shrink-0"
-          />
-        </label>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={invertPdfInDark}
+            aria-labelledby="invert-pdf-label"
+            onClick={onToggleInvertPdf}
+            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors ${
+              invertPdfInDark
+                ? 'bg-btn-primary-bg border-btn-primary-bg'
+                : 'bg-surface-muted border-border-strong/30'
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 rounded-full transition-transform ${
+                invertPdfInDark
+                  ? 'translate-x-6 bg-btn-primary-fg'
+                  : 'translate-x-1 bg-fg'
+              }`}
+            />
+          </button>
+        </div>
       </section>
 
       {/* Google Drive */}

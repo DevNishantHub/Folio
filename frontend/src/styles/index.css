@@ -24,6 +24,9 @@
   --skeleton-sheen: #f7f7f7;
   --reader-stage-bg: #f0f0f0;
   --reader-page-filter: none;
+  --cover-ring: rgba(0, 0, 0, 0.08);
+  --slider-track: #d4d4d4;
+  --slider-thumb: #111111;
 }
 
 [data-theme='comfort'] {
@@ -42,6 +45,9 @@
   --skeleton-sheen: #e9e9e9;
   --reader-stage-bg: #e2e2e2;
   --reader-page-filter: brightness(0.96) contrast(0.96);
+  --cover-ring: rgba(0, 0, 0, 0.12);
+  --slider-track: #bdbdbd;
+  --slider-thumb: #222222;
 }
 
 [data-theme='dark'] {
@@ -60,6 +66,9 @@
   --skeleton-sheen: #262626;
   --reader-stage-bg: #050505;
   --reader-page-filter: none;
+  --cover-ring: rgba(255, 255, 255, 0.12);
+  --slider-track: #3a3a3a;
+  --slider-thumb: #ffffff;
 }
 
 [data-theme='dark'][data-invert-pdf='true'] {
@@ -149,25 +158,85 @@
 
 /* Editorial book cover shadow (strictly monochrome alpha) */
 .book-cover-frame {
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 4px 12px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 0 0 1px var(--cover-ring), 0 1px 2px rgba(0, 0, 0, 0.06), 0 6px 14px rgba(0, 0, 0, 0.06);
 }
 [data-theme='dark'] .book-cover-frame {
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+  box-shadow: 0 0 0 1px var(--cover-ring), 0 2px 6px rgba(0, 0, 0, 0.65);
+}
+
+/* Custom monochrome range slider (works identically in Light, Comfort & Dark) */
+.mono-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  background: transparent;
+  cursor: pointer;
+  margin: 0;
+}
+.mono-slider:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+.mono-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  background: var(--slider-track);
+  border-radius: 1px;
+}
+.mono-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -6px;
+  border-radius: 9999px;
+  background: var(--slider-thumb);
+  border: 2px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--slider-thumb);
+  transition: transform 0.1s ease;
+}
+.mono-slider:hover::-webkit-slider-thumb,
+.mono-slider:active::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+.mono-slider::-moz-range-track {
+  height: 2px;
+  background: var(--slider-track);
+  border-radius: 1px;
+}
+.mono-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--slider-thumb);
+  border: 2px solid var(--bg);
+  box-shadow: 0 0 0 1px var(--slider-thumb);
+  transition: transform 0.1s ease;
+}
+.mono-slider::-moz-range-progress {
+  height: 2px;
+  background: var(--slider-thumb);
 }
 
 /* Reusable button classes */
 @layer components {
   .btn-primary {
-    @apply inline-flex items-center justify-center gap-2 bg-btn-primary-bg text-btn-primary-fg px-4 py-2 text-sm font-medium rounded-sm transition-opacity hover:opacity-85 disabled:opacity-40 disabled:cursor-not-allowed min-h-[40px];
+    @apply inline-flex items-center justify-center gap-2 bg-btn-primary-bg text-btn-primary-fg px-4 py-2 text-sm font-medium rounded-sm transition-opacity hover:opacity-85 disabled:opacity-40 disabled:cursor-not-allowed min-h-[42px];
   }
   .btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 bg-transparent text-fg border border-border px-4 py-2 text-sm font-medium rounded-sm transition-colors hover:bg-surface-muted hover:border-border-strong disabled:opacity-40 disabled:cursor-not-allowed min-h-[40px];
+    @apply inline-flex items-center justify-center gap-2 bg-transparent text-fg border border-border px-4 py-2 text-sm font-medium rounded-sm transition-colors hover:bg-surface-muted hover:border-border-strong disabled:opacity-40 disabled:cursor-not-allowed min-h-[42px];
   }
   .btn-icon {
     @apply inline-flex items-center justify-center text-fg-secondary hover:text-fg hover:bg-surface-muted rounded-sm transition-colors disabled:opacity-35 disabled:cursor-not-allowed min-w-[40px] min-h-[40px];
   }
   .input-field {
-    @apply w-full bg-bg text-fg border border-border px-3 py-2 text-sm rounded-sm placeholder:text-fg-muted focus:border-border-strong focus:outline-none min-h-[40px];
+    @apply w-full bg-bg text-fg border border-border px-3 py-2 text-sm rounded-sm placeholder:text-fg-muted focus:border-border-strong focus:outline-none min-h-[42px];
+  }
+  .select-field {
+    @apply bg-bg text-fg border border-border pl-3 pr-8 py-2 text-sm rounded-sm focus:border-border-strong focus:outline-none min-h-[42px] appearance-none cursor-pointer;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23777777' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
   }
 }
 

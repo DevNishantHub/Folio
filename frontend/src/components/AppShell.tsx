@@ -22,61 +22,57 @@ export function AppShell({ children, theme, onCycleTheme }: AppShellProps) {
 
   return (
     <div className="min-h-[100dvh] flex flex-col bg-bg text-fg">
-      {/* Top minimal header */}
+      {/* Editorial minimal top bar — text-only desktop nav with flush active underline */}
       <header className="sticky top-0 z-30 bg-bg/95 backdrop-blur-sm border-b border-border pt-safe">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-8 min-w-0">
-            <NavLink to="/" className="text-base font-semibold tracking-tight text-fg shrink-0">
+          <div className="flex items-center gap-8 min-w-0 h-full">
+            <NavLink
+              to="/"
+              className="text-base font-semibold tracking-tight text-fg shrink-0 flex items-center h-full"
+            >
               Folio
             </NavLink>
 
-            <nav className="hidden md:flex items-center gap-1" aria-label="Primary">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    end={item.end}
-                    className={({ isActive }) =>
-                      `inline-flex items-center gap-2 px-3 py-1.5 text-sm rounded-sm transition-colors ${
-                        isActive
-                          ? 'text-fg bg-surface-muted font-medium'
-                          : 'text-fg-secondary hover:text-fg hover:bg-surface-muted/60'
-                      }`
-                    }
-                  >
-                    <Icon className="w-4 h-4" strokeWidth={1.6} />
-                    <span>{item.label}</span>
-                  </NavLink>
-                );
-              })}
+            <nav className="hidden md:flex items-center gap-6 h-full" aria-label="Primary">
+              {navItems.map((item) => (
+                <NavLink
+                  key={item.to}
+                  to={item.to}
+                  end={item.end}
+                  className={({ isActive }) =>
+                    `relative h-full inline-flex items-center text-sm transition-colors ${
+                      isActive
+                        ? 'text-fg font-medium after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-fg'
+                        : 'text-fg-secondary hover:text-fg'
+                    }`
+                  }
+                >
+                  {item.label}
+                </NavLink>
+              ))}
             </nav>
           </div>
 
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={onCycleTheme}
-              className="btn-icon px-2.5 gap-1.5 text-xs"
-              title={`Theme: ${themeLabel} (click to switch)`}
-              aria-label={`Switch theme, current theme ${themeLabel}`}
-            >
-              <ThemeIcon className="w-4 h-4" strokeWidth={1.75} />
-              <span className="hidden sm:inline">{themeLabel}</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onCycleTheme}
+            className="btn-icon -mr-2"
+            title={`Theme: ${themeLabel} (click to switch)`}
+            aria-label={`Switch theme, current theme ${themeLabel}`}
+          >
+            <ThemeIcon className="w-[18px] h-[18px]" strokeWidth={1.65} />
+          </button>
         </div>
       </header>
 
       {/* Main page content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-8 pb-24 md:pb-12 min-w-0">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-12 min-w-0">
         {children}
       </main>
 
-      {/* Mobile bottom navigation bar */}
+      {/* Mobile bottom navigation bar with active top rule */}
       <nav
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-bg border-t border-border pb-safe"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-bg/95 backdrop-blur-sm border-t border-border pb-safe"
         aria-label="Mobile navigation"
       >
         <div className="grid grid-cols-4 h-14">
@@ -88,12 +84,14 @@ export function AppShell({ children, theme, onCycleTheme }: AppShellProps) {
                 to={item.to}
                 end={item.end}
                 className={({ isActive }) =>
-                  `flex flex-col items-center justify-center gap-0.5 text-[11px] min-h-[44px] ${
-                    isActive ? 'text-fg font-medium' : 'text-fg-muted'
+                  `relative flex flex-col items-center justify-center gap-0.5 text-[11px] min-h-[44px] transition-colors ${
+                    isActive
+                      ? 'text-fg font-medium before:absolute before:top-0 before:left-1/4 before:right-1/4 before:h-[2px] before:bg-fg'
+                      : 'text-fg-muted'
                   }`
                 }
               >
-                <Icon className="w-[18px] h-[18px]" strokeWidth={1.7} />
+                <Icon className="w-[18px] h-[18px]" strokeWidth={1.65} />
                 <span>{item.label}</span>
               </NavLink>
             );

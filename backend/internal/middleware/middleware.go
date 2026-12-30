@@ -126,7 +126,7 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			next.ServeHTTP(sw, r)
 
 			// Skip noisy health checks unless they fail.
-			if (r.URL.Path == "/healthz" || r.URL.Path == "/api/health") && sw.status < 400 {
+			if isHealthPath(r.URL.Path) && sw.status < 400 {
 				return
 			}
 
@@ -209,7 +209,7 @@ func (rl *RateLimiter) Allow(key string) bool {
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// PDF.js sends bursts of HTTP Range requests while reading; allow generous streaming.
-		if strings.HasSuffix(r.URL.Path, "/content") || r.URL.Path == "/healthz" || r.URL.Path == "/api/health" {
+		if strings.HasSuffix(r.URL.Path, "/content") || isHealthPath(r.URL.Path) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -221,6 +221,10 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isHealthPath(p string) bool {
+	return p == "/" || p == "/health" || p == "/healthz" || p == "/api/health"
 }
 
 func clientIP(r *http.Request) string {

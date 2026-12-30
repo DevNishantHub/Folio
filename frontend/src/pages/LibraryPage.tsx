@@ -136,13 +136,29 @@ export function LibraryPage({ user }: LibraryPageProps) {
   const rowCount = viewMode === 'grid' ? Math.ceil(books.length / cols) : books.length;
   const listRef = useRef<HTMLDivElement>(null);
 
+  const estimateRowHeight = useMemo(() => {
+    if (viewMode === 'list') return 88;
+    const containerW = listRef.current?.clientWidth || (typeof window !== 'undefined' ? Math.min(window.innerWidth - 32, 1232) : 1024);
+    const gap = containerW >= 640 ? 20 : 16;
+    const cardW = (containerW - gap * (cols - 1)) / Math.max(1, cols);
+    // 2:3 cover height + progress bar + title/author/meta + row bottom padding
+    return Math.round(cardW * 1.5 + 128);
+  }, [viewMode, cols]);
+
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
     getScrollElement: () => (typeof document !== 'undefined' ? document.documentElement : null),
-    estimateSize: () => (viewMode === 'grid' ? 310 : 88),
+    estimateSize: () => estimateRowHeight,
     overscan: 3,
     enabled: books.length > 48,
   });
+
+  // Re-measure when grid column count or view mode changes so rows never overlap
+  useEffect(() => {
+    if (books.length > 48) {
+      rowVirtualizer.measure();
+    }
+  }, [cols, viewMode, books.length, rowVirtualizer]);
 
   const shouldVirtualize = books.length > 48;
   const hasFilters = Boolean(search || collectionId || folderFilter);
@@ -235,17 +251,23 @@ export function LibraryPage({ user }: LibraryPageProps) {
               {continueBook.author && (
                 <p className="text-xs sm:text-sm text-fg-secondary truncate">{continueBook.author}</p>
               )}
-              <div className="flex items-center gap-3 text-xs text-fg-muted pt-0.5">
-                <span className="tabular-nums">
+              <div className="flex items-center gap-3 text-xs text-fg-muted pt-0.5 tabular-nums">
+                <span>
                   Page {continueBook.currentPage}
                   {continueBook.pageCount > 0 ? ` of ${continueBook.pageCount}` : ''}
                 </span>
                 {continueBook.percentage > 0 && (
-                  <span className="tabular-nums">{Math.round(continueBook.percentage)}%</span>
+                  <span>{Math.round(continueBook.percentage)}%</span>
                 )}
               </div>
+              <div className="max-w-xs h-[2px] bg-surface-muted overflow-hidden" aria-hidden="true">
+                <div
+                  className="h-full bg-fg transition-[width]"
+                  style={{ width: `${Math.min(100, Math.round(continueBook.percentage || 0))}%` }}
+                />
+              </div>
               <div className="pt-2">
-                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-4 py-1.5 min-h-[36px]">
+                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-5 py-1.5 min-h-[38px]">
                   Resume
                 </Link>
               </div>
@@ -315,7 +337,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             <select
               value={sort}
               onChange={(e) => setSort(e.target.value as SortOption)}
-              className="input-field w-auto flex-1 sm:flex-initial pr-8"
+              className="select-field flex-1 sm:flex-initial min-w-[152px]"
               aria-label="Sort books"
             >
               <option value="recent">Recently opened</option>
@@ -324,11 +346,11 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <option value="author">Author</option>
             </select>
 
-            <div className="flex border border-border rounded-sm overflow-hidden shrink-0">
+            <div className="flex border border-border rounded-sm overflow-hidden shrink-0 h-[42px]">
               <button
                 type="button"
                 onClick={() => setViewMode('grid')}
-                className={`p-2 min-w-[40px] min-h-[40px] flex items-center justify-center transition-colors ${
+                className={`w-[42px] h-full flex items-center justify-center transition-colors ${
                   viewMode === 'grid' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
                 }`}
                 aria-label="Grid view"
@@ -339,7 +361,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <button
                 type="button"
                 onClick={() => setViewMode('list')}
-                className={`p-2 min-w-[40px] min-h-[40px] flex items-center justify-center transition-colors ${
+                className={`w-[42px] h-full flex items-center justify-center border-l border-border transition-colors ${
                   viewMode === 'list' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
                 }`}
                 aria-label="List view"
@@ -357,7 +379,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             <select
               value={collectionId}
               onChange={(e) => setCollectionId(e.target.value)}
-              className="bg-transparent border border-border rounded-sm px-2.5 py-1.5 text-xs text-fg min-h-[34px]"
+              className="select-field py-1.5 min-h-[36px] text-xs"
               aria-label="Filter by collection"
             >
               <option value="">All collections</option>
@@ -372,7 +394,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <select
                 value={folderFilter}
                 onChange={(e) => setFolderFilter(e.target.value)}
-                className="bg-transparent border border-border rounded-sm px-2.5 py-1.5 text-xs text-fg min-h-[34px]"
+                className="select-field py-1.5 min-h-[36px] text-xs"
                 aria-label="Filter by folder"
               >
                 <option value="">All folders</option>
@@ -460,6 +482,8 @@ export function LibraryPage({ user }: LibraryPageProps) {
                 return (
                   <div
                     key={book.id}
+                    data-index={virtualRow.index}
+                    ref={rowVirtualizer.measureElement}
                     style={{
                       position: 'absolute',
                       top: 0,
@@ -477,6 +501,8 @@ export function LibraryPage({ user }: LibraryPageProps) {
               return (
                 <div
                   key={virtualRow.key}
+                  data-index={virtualRow.index}
+                  ref={rowVirtualizer.measureElement}
                   style={{
                     position: 'absolute',
                     top: 0,
@@ -485,7 +511,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                     transform: `translateY(${virtualRow.start}px)`,
                     gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
                   }}
-                  className="grid gap-x-4 sm:gap-x-5 pb-7"
+                  className="grid gap-x-4 sm:gap-x-5 pb-8"
                 >
                   {slice.map((book) => (
                     <BookGridCard key={book.id} book={book} onEdit={setEditingBook} />

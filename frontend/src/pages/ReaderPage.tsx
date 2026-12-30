@@ -7,17 +7,15 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
-  Contrast,
   Loader2,
   Maximize2,
   Minimize2,
   Minus,
-  Moon,
   PanelLeft,
   Plus,
   Rows3,
+  SlidersHorizontal,
   Square,
-  Sun,
 } from 'lucide-react';
 import { api } from '../services/api';
 import { useToast } from '../components/Toast';
@@ -46,12 +44,17 @@ type FitMode = 'width' | 'page' | 'manual';
 const SIDEBAR_WIDTH_KEY = 'folio_sidebar_width';
 const LAYOUT_KEY = 'folio_reader_layout';
 
-export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertPdf }: ReaderPageProps) {
+export function ReaderPage({
+  theme,
+  onSetTheme,
+  invertPdfInDark,
+  onToggleInvertPdf,
+}: ReaderPageProps) {
   const { bookId } = useParams<{ bookId: string }>();
   const queryClient = useQueryClient();
   const { notify } = useToast();
 
-  // Viewport sizing
+  // Viewport sizing (stable — toolbars float as overlays so pages never jump)
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ width: 800, height: 600 });
   const isNarrow = stageSize.width < 768;
@@ -64,11 +67,13 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
   const [reloadNonce, setReloadNonce] = useState(0);
   const [outline, setOutline] = useState<OutlineNode[]>([]);
   const [pageRatios, setPageRatios] = useState<Record<number, number>>({});
-  const defaultRatioRef = useRef(0.707); // A4-ish fallback until page 1 loads
+  const defaultRatioRef = useRef(0.707);
 
   // Reading state
   const [currentPage, setCurrentPage] = useState(1);
+  const [pageInputOpen, setPageInputOpen] = useState(false);
   const [pageInput, setPageInput] = useState('1');
+  const [scrubPreview, setScrubPreview] = useState<number | null>(null);
   const [initialPageApplied, setInitialPageApplied] = useState(false);
   const [fitMode, setFitMode] = useState<FitMode>('width');
   const [zoom, setZoom] = useState(1);
@@ -84,14 +89,16 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
 
   // UI Chrome
   const [toolbarVisible, setToolbarVisible] = useState(true);
+  const [displayOpen, setDisplayOpen] = useState(false);
+  const displayMenuRef = useRef<HTMLDivElement | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>('toc');
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     try {
       const n = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
-      return Number.isFinite(n) && n >= 240 && n <= 480 ? n : 296;
+      return Number.isFinite(n) && n >= 256 && n <= 480 ? n : 300;
     } catch {
-      return 296;
+      return 300;
     }
   });
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -101,8 +108,9 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
   const pageSlotRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const continuousScrollLockRef = useRef(false);
 
-  // Pinch-to-zoom tracking
+  // Touch gestures (pinch-to-zoom + horizontal swipe page turn)
   const pinchRef = useRef<{ dist: number; startZoom: number } | null>(null);
+  const swipeRef = useRef<{ x: number; y: number; canSwipe: boolean } | null>(null);
 
   // Fetch metadata & reading state
   const bookQuery = useQuery({
@@ -143,6 +151,18 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
       // ignore
     }
   }, [sidebarWidth]);
+
+  // Close Display popover on outside click
+  useEffect(() => {
+    if (!displayOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (displayMenuRef.current && !displayMenuRef.current.contains(e.target as Node)) {
+        setDisplayOpen(false);
+      }
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    return () => window.removeEventListener('pointerdown', onPointerDown);
+  }, [displayOpen]);
 
   // Observe reader viewport size (preserves reading position on rotation/resize)
   useEffect(() => {
@@ -191,7 +211,6 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
         setDoc(pdf);
         setNumPages(pdf.numPages);
 
-        // Grab page 1 dimensions quickly so placeholders have exact aspect ratio
         try {
           const p1 = await pdf.getPage(1);
           const vp = p1.getViewport({ scale: 1 });
@@ -204,12 +223,10 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
           // fallback ratio remains
         }
 
-        // Load outline asynchronously
         loadPdfOutline(pdf).then((nodes) => {
           if (active) setOutline(nodes);
         });
 
-        // Enrich metadata & generate cover thumbnail if missing (non-blocking)
         const currentBook = queryClient.getQueryData<typeof bookQuery.data>(['book', bookId]);
         extractPdfMetadata(pdf).then((meta) => {
           if (!active) return;
@@ -265,7 +282,6 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     setPageInput(String(clamped));
     setInitialPageApplied(true);
 
-    // Log session open immediately once
     if (bookId) {
       api
         .saveProgress(bookId, { currentPage: clamped, totalPages: doc.numPages, logHistory: true })
@@ -280,12 +296,11 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     }
   }, [doc, initialPageApplied, progressQuery.isFetched, progressQuery.data, bookQuery.data, bookId, effectiveLayout]);
 
-  // Keep page input synchronized with current page
   useEffect(() => {
     setPageInput(String(currentPage));
   }, [currentPage]);
 
-  // Debounced reading progress persistence + flush on pagehide/unmount
+  // Debounced progress persistence + flush on pagehide/unmount
   const latestProgressRef = useRef({ bookId, currentPage, numPages });
   latestProgressRef.current = { bookId, currentPage, numPages };
 
@@ -382,7 +397,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
           continuousScrollLockRef.current = false;
         }, 250);
       } else if (viewportRef.current) {
-        viewportRef.current.scrollTop = 0;
+        viewportRef.current.scrollTo({ top: 0, left: 0 });
       }
     },
     [numPages, effectiveLayout]
@@ -420,7 +435,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     mutationFn: (label: string) => api.createBookmark(bookId!, currentPage, label),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['bookmarks', bookId] });
-      notify(`Bookmarked page ${currentPage}.`);
+      notify(`Bookmarked page ${currentPage}`);
     },
   });
 
@@ -428,7 +443,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     mutationFn: api.deleteBookmark,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['bookmarks', bookId] });
-      notify('Bookmark removed.');
+      notify('Bookmark removed');
     },
   });
 
@@ -436,7 +451,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     mutationFn: (content: string) => api.createNote(bookId!, currentPage, content),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['notes', bookId] });
-      notify('Note saved.');
+      notify('Note saved');
     },
   });
 
@@ -444,7 +459,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     mutationFn: ({ id, content }: { id: string; content: string }) => api.updateNote(id, content),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['notes', bookId] });
-      notify('Note updated.');
+      notify('Note updated');
     },
   });
 
@@ -452,7 +467,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     mutationFn: api.deleteNote,
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['notes', bookId] });
-      notify('Note deleted.');
+      notify('Note deleted');
     },
   });
 
@@ -512,16 +527,17 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
           setSidebarOpen((v) => !v);
           break;
         case 'Escape':
-          if (sidebarOpen) setSidebarOpen(false);
+          if (displayOpen) setDisplayOpen(false);
+          else if (pageInputOpen) setPageInputOpen(false);
+          else if (sidebarOpen) setSidebarOpen(false);
           else if (!toolbarVisible) setToolbarVisible(true);
           break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [stepPage, toggleBookmark, toggleFullscreen, sidebarOpen, toolbarVisible]);
+  }, [stepPage, toggleBookmark, toggleFullscreen, displayOpen, pageInputOpen, sidebarOpen, toolbarVisible]);
 
-  // Compute rendered page width cleanly for every layout & fit mode
   const handlePageSize = useCallback((p: number, w: number, h: number) => {
     if (w > 0 && h > 0) {
       const ratio = w / h;
@@ -535,23 +551,24 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
   const currentRatio = pageRatios[currentPage] ?? defaultRatioRef.current;
 
   const computedPageWidth = useMemo(() => {
-    const padX = isNarrow ? 12 : 40;
-    const padY = isNarrow ? 16 : 36;
+    const padX = isNarrow ? 24 : 64;
+    // Account for overlaid top header & bottom bar comfortably in fit-page mode
+    const padY = isNarrow ? 128 : 136;
     const availW = Math.max(200, stageSize.width - padX);
-    const availH = Math.max(200, stageSize.height - padY);
+    const availH = Math.max(220, stageSize.height - padY);
 
     if (effectiveLayout === 'spread') {
-      const slotW = (availW - 12) / 2;
+      const slotW = (availW - 16) / 2;
       if (fitMode === 'page') {
         return Math.floor(Math.min(slotW, availH * currentRatio));
       }
       if (fitMode === 'width') {
-        return Math.floor(Math.min(slotW, 760));
+        return Math.floor(Math.min(slotW, 740));
       }
-      return Math.floor(Math.min(slotW, 760) * zoom);
+      return Math.floor(Math.min(slotW, 740) * zoom);
     }
 
-    const fitW = Math.min(availW, isNarrow ? availW : 960);
+    const fitW = Math.min(availW, isNarrow ? availW : 920);
     if (fitMode === 'page') {
       return Math.floor(Math.min(availW, availH * currentRatio));
     }
@@ -561,12 +578,23 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     return Math.floor(fitW * zoom);
   }, [stageSize, isNarrow, effectiveLayout, fitMode, currentRatio, zoom]);
 
-  // Touch handlers for pinch-to-zoom without interfering with normal scrolling
+  // Touch handlers: pinch-to-zoom + horizontal swipe (single/spread when unzoomed)
   const onTouchStart = (e: React.TouchEvent) => {
     if (e.touches.length === 2) {
+      swipeRef.current = null;
       const dx = e.touches[0].clientX - e.touches[1].clientX;
       const dy = e.touches[0].clientY - e.touches[1].clientY;
       pinchRef.current = { dist: Math.hypot(dx, dy), startZoom: zoom };
+      return;
+    }
+    if (e.touches.length === 1 && effectiveLayout !== 'continuous') {
+      const el = viewportRef.current;
+      const canSwipe = Boolean(el && el.scrollWidth <= el.clientWidth + 4);
+      swipeRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+        canSwipe,
+      };
     }
   };
 
@@ -581,19 +609,24 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     }
   };
 
-  const onTouchEnd = () => {
-    pinchRef.current = null;
+  const onTouchEnd = (e: React.TouchEvent) => {
+    if (pinchRef.current) {
+      pinchRef.current = null;
+      return;
+    }
+    if (swipeRef.current?.canSwipe && e.changedTouches.length === 1) {
+      const dx = e.changedTouches[0].clientX - swipeRef.current.x;
+      const dy = e.changedTouches[0].clientY - swipeRef.current.y;
+      if (Math.abs(dx) >= 55 && Math.abs(dy) <= 45 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        stepPage(dx < 0 ? 1 : -1);
+      }
+    }
+    swipeRef.current = null;
   };
 
-  // Cycle theme directly in reader
-  const cycleTheme = () => {
-    onSetTheme(theme === 'light' ? 'comfort' : theme === 'comfort' ? 'dark' : 'light');
-  };
-  const ThemeIcon = theme === 'dark' ? Moon : theme === 'comfort' ? Contrast : Sun;
+  const displayPage = scrubPreview ?? currentPage;
+  const pct = numPages > 0 ? Math.round((displayPage / numPages) * 100) : 0;
 
-  const pct = numPages > 0 ? Math.round((currentPage / numPages) * 100) : 0;
-
-  // Spread pages array
   const displayedPages = useMemo(() => {
     if (effectiveLayout === 'spread') {
       const left = currentPage % 2 === 0 && currentPage > 1 ? currentPage - 1 : currentPage;
@@ -608,212 +641,349 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
     else pageSlotRefs.current.delete(p);
   }, []);
 
-  return (
-    <div className="h-[100dvh] w-full flex flex-col bg-[var(--reader-stage-bg)] text-fg overflow-hidden">
-      {/* Top minimal toolbar */}
-      <header
-        className={`z-30 bg-bg border-b border-border pt-safe transition-all duration-150 shrink-0 ${
-          toolbarVisible ? 'opacity-100 translate-y-0' : 'opacity-0 -translate-y-full h-0 overflow-hidden border-b-0 pointer-events-none'
-        }`}
-      >
-        <div className="h-12 px-2 sm:px-3 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1 min-w-0 flex-1">
-            <Link to="/" className="btn-icon shrink-0" aria-label="Back to library">
-              <ArrowLeft className="w-4 h-4" strokeWidth={1.75} />
-            </Link>
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((v) => !v)}
-              className={`btn-icon shrink-0 ${sidebarOpen ? 'bg-surface-muted text-fg' : ''}`}
-              aria-label="Toggle sidebar"
-              title="Sidebar (T)"
-            >
-              <PanelLeft className="w-4 h-4" strokeWidth={1.75} />
-            </button>
-            <h1 className="text-xs sm:text-sm font-medium text-fg truncate ml-1">
-              {bookQuery.data?.title || 'Loading...'}
-            </h1>
-          </div>
+  const canFullscreen = typeof document !== 'undefined' && Boolean(document.documentElement.requestFullscreen);
 
-          <div className="flex items-center gap-0.5 shrink-0">
-            {/* Layout toggle */}
-            <div className="hidden sm:flex items-center border border-border rounded-sm mr-1">
+  return (
+    <div className="h-[100dvh] w-full flex bg-[var(--reader-stage-bg)] text-fg overflow-hidden">
+      {/* Sidebar (desktop inline collapsible / mobile drawer) */}
+      {doc && (
+        <ReaderSidebar
+          open={sidebarOpen}
+          width={sidebarWidth}
+          onWidthChange={setSidebarWidth}
+          onClose={() => setSidebarOpen(false)}
+          activeTab={sidebarTab}
+          onTabChange={setSidebarTab}
+          doc={doc}
+          currentPage={currentPage}
+          totalPages={numPages}
+          outline={outline}
+          bookmarks={bookmarks}
+          notes={notes}
+          onGoToPage={goToPage}
+          onAddBookmark={(label) => addBookmarkMutation.mutate(label)}
+          onDeleteBookmark={(id) => deleteBookmarkMutation.mutate(id)}
+          onAddNote={(content) => addNoteMutation.mutate(content)}
+          onUpdateNote={(id, content) => updateNoteMutation.mutate({ id, content })}
+          onDeleteNote={(id) => deleteNoteMutation.mutate(id)}
+        />
+      )}
+
+      {/* Main reader canvas container with floating overlay chrome (zero page jump!) */}
+      <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+        {/* Overlaid Top Bar */}
+        <header
+          className={`absolute top-0 left-0 right-0 z-30 bg-bg/95 backdrop-blur-sm border-b border-border pt-safe transition-all duration-200 ${
+            toolbarVisible
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 -translate-y-full pointer-events-none'
+          }`}
+        >
+          <div className="h-12 px-2 sm:px-3 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-0.5 min-w-0 flex-1">
+              <Link to="/" className="btn-icon min-w-[44px] min-h-[44px]" aria-label="Back to library">
+                <ArrowLeft className="w-[18px] h-[18px]" strokeWidth={1.7} />
+              </Link>
               <button
                 type="button"
-                onClick={() => setLayout('single')}
-                className={`p-1.5 ${layout === 'single' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'}`}
-                aria-label="Single page layout"
-                title="Single page"
+                onClick={() => setSidebarOpen((v) => !v)}
+                className={`btn-icon min-w-[44px] min-h-[44px] ${
+                  sidebarOpen ? 'bg-surface-muted text-fg' : ''
+                }`}
+                aria-label="Toggle sidebar"
+                title="Contents & Notes (T)"
               >
-                <Square className="w-3.5 h-3.5" strokeWidth={1.75} />
+                <PanelLeft className="w-[18px] h-[18px]" strokeWidth={1.7} />
               </button>
-              <button
-                type="button"
-                onClick={() => setLayout('spread')}
-                className={`p-1.5 ${layout === 'spread' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'}`}
-                aria-label="Two-page spread layout"
-                title="Two-page spread"
-              >
-                <Columns2 className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setLayout('continuous')}
-                className={`p-1.5 ${layout === 'continuous' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'}`}
-                aria-label="Continuous scroll layout"
-                title="Continuous scroll"
-              >
-                <Rows3 className="w-3.5 h-3.5" strokeWidth={1.75} />
-              </button>
+              <h1 className="text-xs sm:text-sm font-medium text-fg truncate ml-1">
+                {bookQuery.data?.title || 'Loading...'}
+              </h1>
             </div>
 
-            {/* Mobile layout toggle (single <-> continuous) */}
-            <button
-              type="button"
-              onClick={() => setLayout((l) => (l === 'continuous' ? 'single' : 'continuous'))}
-              className="sm:hidden btn-icon"
-              aria-label="Toggle scroll mode"
-              title={effectiveLayout === 'continuous' ? 'Switch to single page' : 'Switch to continuous scroll'}
-            >
-              {effectiveLayout === 'continuous' ? (
-                <Rows3 className="w-4 h-4" strokeWidth={1.75} />
-              ) : (
-                <Square className="w-4 h-4" strokeWidth={1.75} />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleBookmark}
-              className="btn-icon"
-              aria-label={currentBookmark ? 'Remove bookmark' : 'Bookmark page'}
-              title="Bookmark (B)"
-            >
-              <BookmarkIcon
-                className="w-4 h-4"
-                strokeWidth={1.75}
-                fill={currentBookmark ? 'currentColor' : 'none'}
-              />
-            </button>
-
-            <button
-              type="button"
-              onClick={cycleTheme}
-              className="btn-icon"
-              aria-label={`Switch theme (${theme})`}
-              title={`Theme: ${theme}`}
-            >
-              <ThemeIcon className="w-4 h-4" strokeWidth={1.75} />
-            </button>
-
-            {theme === 'dark' && (
+            <div className="flex items-center gap-0.5 shrink-0" ref={displayMenuRef}>
               <button
                 type="button"
-                onClick={onToggleInvertPdf}
-                className={`hidden sm:inline-flex text-[11px] px-2 py-1 border rounded-sm ml-0.5 ${
-                  invertPdfInDark ? 'border-border-strong bg-surface-muted text-fg' : 'border-border text-fg-secondary'
-                }`}
-                title="Invert PDF colors for night reading"
+                onClick={toggleBookmark}
+                className="btn-icon min-w-[44px] min-h-[44px]"
+                aria-label={currentBookmark ? 'Remove bookmark' : 'Bookmark page'}
+                title="Bookmark (B)"
               >
-                Invert
+                <BookmarkIcon
+                  className="w-[18px] h-[18px]"
+                  strokeWidth={1.7}
+                  fill={currentBookmark ? 'currentColor' : 'none'}
+                />
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className="hidden sm:inline-flex btn-icon"
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              title="Fullscreen (F)"
-            >
-              {isFullscreen ? (
-                <Minimize2 className="w-4 h-4" strokeWidth={1.75} />
-              ) : (
-                <Maximize2 className="w-4 h-4" strokeWidth={1.75} />
+              <button
+                type="button"
+                onClick={() => setDisplayOpen((v) => !v)}
+                className={`btn-icon min-w-[44px] min-h-[44px] ${
+                  displayOpen ? 'bg-surface-muted text-fg' : ''
+                }`}
+                aria-label="Display settings"
+                aria-expanded={displayOpen}
+                title="Layout, theme & zoom"
+              >
+                <SlidersHorizontal className="w-[18px] h-[18px]" strokeWidth={1.7} />
+              </button>
+
+              {/* Unified Display Popover (cleanly replaces cluttered toolbar icons) */}
+              {displayOpen && (
+                <div
+                  className="absolute top-[calc(100%+6px)] right-2 sm:right-3 w-[276px] max-w-[calc(100vw-16px)] bg-bg border border-border rounded-sm p-4 space-y-4 z-40"
+                  style={{ boxShadow: '0 8px 24px rgba(0, 0, 0, 0.16)' }}
+                  role="dialog"
+                  aria-label="Display settings"
+                >
+                  {/* Layout */}
+                  <div className="space-y-2">
+                    <div className="text-[11px] uppercase tracking-widest text-fg-muted">
+                      Layout
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setLayout('single')}
+                        className={`flex flex-col items-center gap-1 py-2 text-[11px] border rounded-sm transition-colors ${
+                          layout === 'single'
+                            ? 'bg-btn-primary-bg text-btn-primary-fg border-btn-primary-bg'
+                            : 'border-border text-fg-secondary hover:border-border-strong'
+                        }`}
+                      >
+                        <Square className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        Single
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLayout('spread')}
+                        className={`hidden sm:flex flex-col items-center gap-1 py-2 text-[11px] border rounded-sm transition-colors ${
+                          layout === 'spread'
+                            ? 'bg-btn-primary-bg text-btn-primary-fg border-btn-primary-bg'
+                            : 'border-border text-fg-secondary hover:border-border-strong'
+                        }`}
+                      >
+                        <Columns2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        Spread
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLayout('continuous')}
+                        className={`flex flex-col items-center gap-1 py-2 text-[11px] border rounded-sm transition-colors ${
+                          layout === 'continuous'
+                            ? 'bg-btn-primary-bg text-btn-primary-fg border-btn-primary-bg'
+                            : 'border-border text-fg-secondary hover:border-border-strong'
+                        }`}
+                      >
+                        <Rows3 className="w-3.5 h-3.5" strokeWidth={1.75} />
+                        Scroll
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Theme */}
+                  <div className="space-y-2 pt-3 border-t border-border">
+                    <div className="text-[11px] uppercase tracking-widest text-fg-muted">
+                      Theme
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(['light', 'comfort', 'dark'] as ThemeMode[]).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => onSetTheme(t)}
+                          className={`py-2 text-xs capitalize border rounded-sm transition-colors ${
+                            theme === t
+                              ? 'bg-btn-primary-bg text-btn-primary-fg border-btn-primary-bg font-medium'
+                              : 'border-border text-fg-secondary hover:border-border-strong'
+                          }`}
+                        >
+                          {t}
+                        </button>
+                      ))}
+                    </div>
+
+                    {theme === 'dark' && (
+                      <div className="flex items-center justify-between pt-2">
+                        <span className="text-xs text-fg-secondary">Invert PDF pages</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={invertPdfInDark}
+                          onClick={onToggleInvertPdf}
+                          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                            invertPdfInDark
+                              ? 'bg-btn-primary-bg border-btn-primary-bg'
+                              : 'bg-surface-muted border-border-strong/30'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 rounded-full transition-transform ${
+                              invertPdfInDark
+                                ? 'translate-x-[18px] bg-btn-primary-fg'
+                                : 'translate-x-0.5 bg-fg'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Zoom & Fit */}
+                  <div className="space-y-2 pt-3 border-t border-border">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] uppercase tracking-widest text-fg-muted">
+                        Zoom
+                      </span>
+                      <span className="text-[11px] text-fg-secondary tabular-nums">
+                        {fitMode === 'manual'
+                          ? `${Math.round(zoom * 100)}%`
+                          : fitMode === 'page'
+                            ? 'Fit Page'
+                            : 'Fit Width'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFitMode('manual');
+                          setZoom((z) => clamp(Number((z - 0.15).toFixed(2)), 0.5, 3));
+                        }}
+                        className="btn-secondary flex-1 min-h-[38px] py-0 px-2"
+                        aria-label="Zoom out"
+                      >
+                        <Minus className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFitMode('width');
+                          setZoom(1);
+                        }}
+                        className={`flex-1 min-h-[38px] text-[11px] border rounded-sm px-2 ${
+                          fitMode === 'width'
+                            ? 'border-border-strong text-fg font-medium'
+                            : 'border-border text-fg-secondary'
+                        }`}
+                      >
+                        Width
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFitMode('page');
+                          setZoom(1);
+                        }}
+                        className={`flex-1 min-h-[38px] text-[11px] border rounded-sm px-2 ${
+                          fitMode === 'page'
+                            ? 'border-border-strong text-fg font-medium'
+                            : 'border-border text-fg-secondary'
+                        }`}
+                      >
+                        Page
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFitMode('manual');
+                          setZoom((z) => clamp(Number((z + 0.15).toFixed(2)), 0.5, 3));
+                        }}
+                        className="btn-secondary flex-1 min-h-[38px] py-0 px-2"
+                        aria-label="Zoom in"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Fullscreen */}
+                  {canFullscreen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        toggleFullscreen();
+                        setDisplayOpen(false);
+                      }}
+                      className="btn-secondary w-full min-h-[38px] text-xs"
+                    >
+                      {isFullscreen ? (
+                        <>
+                          <Minimize2 className="w-3.5 h-3.5" />
+                          Exit Fullscreen
+                        </>
+                      ) : (
+                        <>
+                          <Maximize2 className="w-3.5 h-3.5" />
+                          Fullscreen
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
               )}
-            </button>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
 
-      {/* Main reader workspace */}
-      <div className="flex-1 flex min-h-0 relative overflow-hidden">
-        {doc && (
-          <ReaderSidebar
-            open={sidebarOpen}
-            width={sidebarWidth}
-            onWidthChange={setSidebarWidth}
-            onClose={() => setSidebarOpen(false)}
-            activeTab={sidebarTab}
-            onTabChange={setSidebarTab}
-            doc={doc}
-            currentPage={currentPage}
-            totalPages={numPages}
-            outline={outline}
-            bookmarks={bookmarks}
-            notes={notes}
-            onGoToPage={goToPage}
-            onAddBookmark={(label) => addBookmarkMutation.mutate(label)}
-            onDeleteBookmark={(id) => deleteBookmarkMutation.mutate(id)}
-            onAddNote={(content) => addNoteMutation.mutate(content)}
-            onUpdateNote={(id, content) => updateNoteMutation.mutate({ id, content })}
-            onDeleteNote={(id) => deleteNoteMutation.mutate(id)}
-          />
-        )}
-
-        {/* PDF Stage */}
+        {/* Scrollable PDF Stage — block scroll container so zoomed pages NEVER clip left/top */}
         <div
           ref={viewportRef}
           onTouchStart={onTouchStart}
           onTouchMove={onTouchMove}
           onTouchEnd={onTouchEnd}
           onClick={(e) => {
-            // Only toggle distraction-free chrome on deliberate center click/tap (never on buttons or text selection)
             if ((e.target as HTMLElement).closest('button, a, input, textarea')) return;
+            if (displayOpen) {
+              setDisplayOpen(false);
+              return;
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
             if (effectiveLayout !== 'continuous' && !isNarrow) {
-              if (relX < 0.14) {
+              if (relX < 0.15) {
                 stepPage(-1);
                 return;
               }
-              if (relX > 0.86) {
+              if (relX > 0.85) {
                 stepPage(1);
                 return;
               }
             }
-            if (relX >= 0.25 && relX <= 0.75) {
+            if (relX >= 0.22 && relX <= 0.78) {
               setToolbarVisible((v) => !v);
             }
           }}
-          className="flex-1 overflow-auto flex flex-col items-center py-3 sm:py-5 px-2 sm:px-4 min-w-0"
+          className="h-full w-full overflow-auto"
         >
           {pdfError ? (
-            <div className="my-auto max-w-md w-full bg-bg border border-border p-6 text-center space-y-3">
-              <h2 className="text-base font-medium text-fg">Unable to load book</h2>
-              <p className="text-xs text-fg-secondary leading-relaxed">{pdfError}</p>
-              <div className="flex justify-center gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setReloadNonce((n) => n + 1)}
-                  className="btn-primary text-xs"
-                >
-                  Retry
-                </button>
-                <Link to="/" className="btn-secondary text-xs">
-                  Back to Library
-                </Link>
+            <div className="min-h-full flex items-center justify-center p-4">
+              <div className="max-w-md w-full bg-bg border border-border p-6 text-center space-y-3 rounded-sm">
+                <h2 className="text-base font-medium text-fg">Unable to load book</h2>
+                <p className="text-xs text-fg-secondary leading-relaxed">{pdfError}</p>
+                <div className="flex justify-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                    className="btn-primary text-xs"
+                  >
+                    Retry
+                  </button>
+                  <Link to="/" className="btn-secondary text-xs">
+                    Back to Library
+                  </Link>
+                </div>
               </div>
             </div>
           ) : !doc ? (
-            <div className="my-auto flex flex-col items-center gap-3 text-fg-secondary">
+            <div className="min-h-full flex flex-col items-center justify-center gap-3 text-fg-secondary p-4">
               <Loader2 className="w-5 h-5 animate-spin" strokeWidth={1.75} />
-              <div className="text-xs">
+              <div className="text-xs tabular-nums">
                 {loadProgress > 0 ? `Streaming book... ${loadProgress}%` : 'Opening book...'}
               </div>
             </div>
           ) : effectiveLayout === 'continuous' ? (
-            <div className="flex flex-col items-center gap-3 sm:gap-4 w-full">
+            <div className="w-max min-w-full flex flex-col items-center gap-3 sm:gap-5 px-3 sm:px-8 pt-16 pb-28">
               {Array.from({ length: numPages }, (_, i) => i + 1).map((p) => (
                 <div
                   key={p}
@@ -834,7 +1004,7 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
               ))}
             </div>
           ) : (
-            <div className="my-auto flex items-center justify-center gap-3">
+            <div className="w-max min-w-full min-h-full flex items-center justify-center gap-4 px-3 sm:px-8 pt-16 pb-24">
               {displayedPages.map((p) => (
                 <PdfPageCanvas
                   key={p}
@@ -850,117 +1020,132 @@ export function ReaderPage({ theme, onSetTheme, invertPdfInDark, onToggleInvertP
             </div>
           )}
         </div>
-      </div>
 
-      {/* Bottom compact controls bar */}
-      <footer
-        className={`z-30 bg-bg border-t border-border pb-safe transition-all duration-150 shrink-0 ${
-          toolbarVisible ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-full h-0 overflow-hidden border-t-0 pointer-events-none'
-        }`}
-      >
-        {/* Hairline reading progress indicator */}
-        <div className="h-[2px] w-full bg-surface-muted">
-          <div className="h-full bg-fg transition-[width] duration-150" style={{ width: `${pct}%` }} />
-        </div>
+        {/* Quiet persistent reading indicator when chrome is hidden (Apple Books / Kindle pattern) */}
+        {!toolbarVisible && numPages > 0 && (
+          <div className="absolute bottom-0 left-0 right-0 z-20 pointer-events-none pb-safe">
+            <div className="px-4 py-1.5 flex items-center justify-center">
+              <span className="text-[11px] text-fg-muted tabular-nums tracking-wide bg-bg/75 backdrop-blur-[2px] px-2.5 py-0.5 rounded-sm">
+                Page {currentPage} of {numPages} · {pct}%
+              </span>
+            </div>
+            <div className="h-[2px] w-full bg-surface-muted/70">
+              <div className="h-full bg-fg/60 transition-[width] duration-150" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        )}
 
-        <div className="h-12 px-2 sm:px-4 flex items-center justify-between gap-2 text-xs">
-          {/* Page navigation */}
-          <div className="flex items-center gap-1">
+        {/* Overlaid Bottom Navigation Bar — spacious 44px touch targets at 320px+ */}
+        <footer
+          className={`absolute bottom-0 left-0 right-0 z-30 bg-bg/95 backdrop-blur-sm border-t border-border pb-safe transition-all duration-200 ${
+            toolbarVisible
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 translate-y-full pointer-events-none'
+          }`}
+        >
+          {/* Custom scrubber row with floating preview bubble while dragging */}
+          {numPages > 1 && (
+            <div className="relative px-4 pt-2.5">
+              {scrubPreview !== null && (
+                <div className="absolute -top-8 left-1/2 -translate-x-1/2 bg-btn-primary-bg text-btn-primary-fg text-[11px] font-medium tabular-nums px-2.5 py-1 rounded-sm pointer-events-none">
+                  Page {scrubPreview} · {pct}%
+                </div>
+              )}
+              <input
+                type="range"
+                min={1}
+                max={numPages}
+                value={displayPage}
+                onChange={(e) => setScrubPreview(Number(e.target.value))}
+                onPointerUp={() => {
+                  if (scrubPreview !== null) {
+                    goToPage(scrubPreview);
+                    setScrubPreview(null);
+                  }
+                }}
+                onTouchEnd={() => {
+                  if (scrubPreview !== null) {
+                    goToPage(scrubPreview);
+                    setScrubPreview(null);
+                  }
+                }}
+                onKeyUp={(e) => {
+                  if (scrubPreview !== null && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+                    goToPage(scrubPreview);
+                    setScrubPreview(null);
+                  }
+                }}
+                className="mono-slider"
+                aria-label="Scrub to page"
+              />
+            </div>
+          )}
+
+          {/* Symmetric navigation controls */}
+          <div className="h-12 px-2 sm:px-4 flex items-center justify-between gap-2 text-xs">
             <button
               type="button"
               onClick={() => stepPage(-1)}
               disabled={currentPage <= 1}
-              className="btn-icon min-w-[36px] min-h-[36px]"
+              className="btn-icon min-w-[44px] min-h-[44px]"
               aria-label="Previous page"
             >
-              <ChevronLeft className="w-4 h-4" strokeWidth={1.75} />
+              <ChevronLeft className="w-5 h-5" strokeWidth={1.65} />
             </button>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const parsed = parseInt(pageInput, 10);
-                if (Number.isFinite(parsed)) goToPage(parsed);
-                else setPageInput(String(currentPage));
-              }}
-              className="flex items-center gap-1.5"
-            >
-              <input
-                type="text"
-                inputMode="numeric"
-                value={pageInput}
-                onChange={(e) => setPageInput(e.target.value)}
-                onBlur={() => setPageInput(String(currentPage))}
-                className="w-11 text-center bg-bg border border-border rounded-sm py-1 text-xs tabular-nums focus:border-border-strong focus:outline-none"
-                aria-label="Current page number"
-              />
-              <span className="text-fg-muted tabular-nums">/ {numPages || '—'}</span>
-            </form>
+            {pageInputOpen ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const parsed = parseInt(pageInput, 10);
+                  if (Number.isFinite(parsed)) goToPage(parsed);
+                  setPageInputOpen(false);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  autoFocus
+                  value={pageInput}
+                  onChange={(e) => setPageInput(e.target.value)}
+                  onBlur={() => {
+                    setPageInput(String(currentPage));
+                    setPageInputOpen(false);
+                  }}
+                  className="w-16 text-center bg-bg border border-border-strong rounded-sm py-1.5 text-xs tabular-nums focus:outline-none"
+                  aria-label="Jump to page number"
+                />
+                <span className="text-fg-muted tabular-nums">of {numPages || '—'}</span>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setPageInput(String(currentPage));
+                  setPageInputOpen(true);
+                }}
+                className="px-3 py-1.5 min-h-[36px] rounded-sm text-xs text-fg hover:bg-surface-muted transition-colors tabular-nums"
+                title="Click to jump to a page"
+              >
+                <span className="font-medium">{displayPage}</span>
+                <span className="text-fg-muted"> / {numPages || '—'}</span>
+                <span className="text-fg-muted ml-2">{pct}%</span>
+              </button>
+            )}
 
             <button
               type="button"
               onClick={() => stepPage(1)}
               disabled={!numPages || currentPage >= numPages}
-              className="btn-icon min-w-[36px] min-h-[36px]"
+              className="btn-icon min-w-[44px] min-h-[44px]"
               aria-label="Next page"
             >
-              <ChevronRight className="w-4 h-4" strokeWidth={1.75} />
+              <ChevronRight className="w-5 h-5" strokeWidth={1.65} />
             </button>
           </div>
-
-          {/* Range scrubber (tablet/desktop) */}
-          {numPages > 1 && (
-            <input
-              type="range"
-              min={1}
-              max={numPages}
-              value={currentPage}
-              onChange={(e) => goToPage(Number(e.target.value))}
-              className="hidden md:block flex-1 max-w-md mx-4 accent-black h-1 cursor-pointer"
-              aria-label="Jump to page"
-            />
-          )}
-
-          {/* Zoom & fit controls */}
-          <div className="flex items-center gap-1">
-            <span className="hidden sm:inline text-fg-muted tabular-nums mr-1">{pct}%</span>
-
-            <button
-              type="button"
-              onClick={() => {
-                setFitMode('manual');
-                setZoom((z) => clamp(Number((z - 0.15).toFixed(2)), 0.5, 3));
-              }}
-              className="btn-icon min-w-[34px] min-h-[34px]"
-              aria-label="Zoom out"
-            >
-              <Minus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFitMode((m) => (m === 'width' ? 'page' : 'width'));
-                setZoom(1);
-              }}
-              className="px-2 py-1 text-[11px] border border-border rounded-sm text-fg-secondary hover:text-fg hover:border-border-strong min-h-[30px]"
-              title="Toggle Fit Width / Fit Page"
-            >
-              {fitMode === 'manual' ? `${Math.round(zoom * 100)}%` : fitMode === 'page' ? 'Page' : 'Width'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setFitMode('manual');
-                setZoom((z) => clamp(Number((z + 0.15).toFixed(2)), 0.5, 3));
-              }}
-              className="btn-icon min-w-[34px] min-h-[34px]"
-              aria-label="Zoom in"
-            >
-              <Plus className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-          </div>
-        </div>
-      </footer>
+        </footer>
+      </div>
     </div>
   );
 }

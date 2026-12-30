@@ -78,7 +78,7 @@ func main() {
 	r.Use(middleware.RequestLogger(logger))
 	r.Use(limiter.Middleware)
 
-	// Health checks for Render
+	// Health checks for Render (and browser root check)
 	healthHandler := func(w http.ResponseWriter, req *http.Request) {
 		pingCtx, pCancel := context.WithTimeout(req.Context(), 3*time.Second)
 		defer pCancel()
@@ -86,9 +86,17 @@ func main() {
 			httpx.WriteError(w, http.StatusServiceUnavailable, "db_unhealthy", "Database unreachable")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"status":          "ok",
+			"service":         "bookreader-api",
+			"database":        "connected",
+			"oauthConfigured": cfg.GoogleClientID != "" && cfg.GoogleClientSecret != "",
+			"timestamp":       time.Now().UTC().Format(time.RFC3339),
+		})
 	}
+	r.Get("/", healthHandler)
 	r.Get("/healthz", healthHandler)
+	r.Get("/health", healthHandler)
 	r.Get("/api/health", healthHandler)
 
 	// Public OAuth endpoints

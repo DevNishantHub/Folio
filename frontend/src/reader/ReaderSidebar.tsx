@@ -1,6 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
-import { Bookmark as BookmarkIcon, Check, ListTree, Pencil, StickyNote, Trash2, X, Grid } from 'lucide-react';
+import {
+  Bookmark as BookmarkIcon,
+  Check,
+  Grid,
+  ListTree,
+  Pencil,
+  StickyNote,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { Bookmark, Note } from '../types';
 import type { OutlineNode } from './pdfEngine';
 import { isCancelledRenderError } from './pdfEngine';
@@ -27,6 +36,13 @@ interface ReaderSidebarProps {
   onUpdateNote: (id: string, content: string) => void;
   onDeleteNote: (id: string) => void;
 }
+
+const TAB_TITLES: Record<SidebarTab, string> = {
+  toc: 'Table of Contents',
+  thumbs: 'Pages',
+  bookmarks: 'Bookmarks',
+  notes: 'Notes',
+};
 
 const ThumbnailItem = React.memo(function ThumbnailItem({
   doc,
@@ -83,7 +99,7 @@ const ThumbnailItem = React.memo(function ThumbnailItem({
         await task.promise;
       } catch (err) {
         if (!isCancelledRenderError(err)) {
-          // leave subtle placeholder
+          // leave clean placeholder
         }
       } finally {
         page?.cleanup();
@@ -105,14 +121,20 @@ const ThumbnailItem = React.memo(function ThumbnailItem({
       ref={ref}
       type="button"
       onClick={() => onSelect(pageNumber)}
-      className={`flex flex-col items-center gap-1 p-1.5 rounded-sm border transition-colors ${
-        active ? 'border-border-strong bg-surface-muted' : 'border-transparent hover:bg-surface-muted/60'
+      className={`flex flex-col items-center gap-1.5 p-1.5 rounded-sm border transition-colors ${
+        active
+          ? 'border-border-strong bg-surface-muted'
+          : 'border-transparent hover:bg-surface-muted/60'
       }`}
     >
       <div className="w-full aspect-[3/4] bg-white border border-border overflow-hidden flex items-center justify-center">
         <canvas ref={canvasRef} className="w-full h-full object-contain pdf-canvas" />
       </div>
-      <span className={`text-[11px] tabular-nums ${active ? 'text-fg font-medium' : 'text-fg-secondary'}`}>
+      <span
+        className={`text-[11px] tabular-nums ${
+          active ? 'text-fg font-medium' : 'text-fg-secondary'
+        }`}
+      >
         {pageNumber}
       </span>
     </button>
@@ -139,17 +161,26 @@ function OutlineTree({
             disabled={node.pageNumber === null}
             onClick={() => node.pageNumber && onSelect(node.pageNumber)}
             style={{ paddingLeft: `${12 + depth * 14}px` }}
-            className={`w-full flex items-center justify-between gap-2 pr-3 py-2 text-left text-xs rounded-sm hover:bg-surface-muted disabled:opacity-50 ${
-              node.pageNumber === currentPage ? 'bg-surface-muted text-fg font-medium' : 'text-fg-secondary'
+            className={`w-full flex items-center justify-between gap-2 pr-3 py-2.5 min-h-[40px] text-left text-xs rounded-sm hover:bg-surface-muted disabled:opacity-50 ${
+              node.pageNumber === currentPage
+                ? 'bg-surface-muted text-fg font-medium'
+                : 'text-fg-secondary'
             }`}
           >
             <span className="truncate">{node.title}</span>
             {node.pageNumber !== null && (
-              <span className="text-[11px] text-fg-muted tabular-nums shrink-0">{node.pageNumber}</span>
+              <span className="text-[11px] text-fg-muted tabular-nums shrink-0">
+                {node.pageNumber}
+              </span>
             )}
           </button>
           {node.items.length > 0 && (
-            <OutlineTree nodes={node.items} depth={depth + 1} currentPage={currentPage} onSelect={onSelect} />
+            <OutlineTree
+              nodes={node.items}
+              depth={depth + 1}
+              currentPage={currentPage}
+              onSelect={onSelect}
+            />
           )}
         </li>
       ))}
@@ -189,7 +220,7 @@ export function ReaderSidebar({
     const startX = e.clientX;
     const startW = width;
     const onMove = (ev: MouseEvent) => {
-      const next = Math.max(240, Math.min(480, startW + (ev.clientX - startX)));
+      const next = Math.max(256, Math.min(480, startW + (ev.clientX - startX)));
       onWidthChange(next);
     };
     const onUp = () => {
@@ -200,11 +231,11 @@ export function ReaderSidebar({
     window.addEventListener('mouseup', onUp);
   };
 
-  const tabs: { id: SidebarTab; label: string; icon: typeof ListTree }[] = [
+  const tabs: { id: SidebarTab; label: string; icon: typeof ListTree; count?: number }[] = [
     { id: 'toc', label: 'Contents', icon: ListTree },
     { id: 'thumbs', label: 'Pages', icon: Grid },
-    { id: 'bookmarks', label: 'Marks', icon: BookmarkIcon },
-    { id: 'notes', label: 'Notes', icon: StickyNote },
+    { id: 'bookmarks', label: 'Marks', icon: BookmarkIcon, count: bookmarks.length || undefined },
+    { id: 'notes', label: 'Notes', icon: StickyNote, count: notes.length || undefined },
   ];
 
   const handleSelectPage = (p: number) => {
@@ -214,64 +245,87 @@ export function ReaderSidebar({
     }
   };
 
+  const asideStyle = { '--sidebar-w': `${width}px` } as CSSProperties;
+
   return (
     <>
-      {/* Mobile backdrop */}
+      {/* Backdrop on mobile */}
       <div
-        className="md:hidden fixed inset-0 z-40 bg-black/45"
+        className="md:hidden fixed inset-0 z-40 bg-black/50"
         onClick={onClose}
         aria-hidden="true"
       />
 
       <aside
-        style={{ width: undefined }}
-        className="fixed md:relative inset-y-0 left-0 z-50 md:z-20 w-[85vw] max-w-[340px] md:max-w-none bg-bg border-r border-border flex flex-col shrink-0 h-full pt-safe pb-safe"
+        style={asideStyle}
+        className="fixed md:relative inset-y-0 left-0 z-50 md:z-30 w-[86vw] max-w-[340px] md:w-[var(--sidebar-w)] md:max-w-none bg-bg border-r border-border flex flex-col shrink-0 h-full pt-safe pb-safe"
         aria-label="Reader sidebar"
       >
-        {/* Dynamic desktop width wrapper */}
-        <style>{`@media (min-width: 768px) { [aria-label="Reader sidebar"] { width: ${width}px; } }`}</style>
-
-        {/* Tabs header */}
-        <div className="flex items-center justify-between border-b border-border px-2 shrink-0 h-11">
-          <div className="flex items-center gap-0.5 flex-1 min-w-0">
-            {tabs.map((tab) => {
-              const Icon = tab.icon;
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => onTabChange(tab.id)}
-                  className={`flex-1 flex items-center justify-center gap-1 py-2 text-[11px] rounded-sm transition-colors ${
-                    active ? 'bg-surface-muted text-fg font-medium' : 'text-fg-secondary hover:text-fg'
-                  }`}
-                  title={tab.label}
-                >
-                  <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.7} />
-                  <span className="truncate">{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
-          <button type="button" onClick={onClose} className="btn-icon min-w-[32px] min-h-[32px] ml-1" aria-label="Close sidebar">
+        {/* Clean top title row */}
+        <div className="flex items-center justify-between px-4 h-12 border-b border-border shrink-0">
+          <h2 className="text-sm font-semibold tracking-tight text-fg truncate">
+            {TAB_TITLES[activeTab]}
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="btn-icon -mr-2"
+            aria-label="Close sidebar"
+          >
             <X className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
 
+        {/* Balanced 4-column icon-over-label segmented tabs (zero truncation at 256px) */}
+        <div
+          className="grid grid-cols-4 border-b border-border shrink-0"
+          role="tablist"
+          aria-label="Sidebar sections"
+        >
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => onTabChange(tab.id)}
+                className={`relative flex flex-col items-center justify-center gap-1 py-2.5 min-h-[52px] text-[10px] tracking-wide transition-colors ${
+                  active
+                    ? 'text-fg font-medium bg-surface-muted/70 after:absolute after:bottom-0 after:left-0 after:right-0 after:h-[2px] after:bg-fg'
+                    : 'text-fg-secondary hover:text-fg hover:bg-surface-muted/40'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" strokeWidth={1.65} />
+                <span>
+                  {tab.label}
+                  {tab.count ? ` (${tab.count})` : ''}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
         {/* Tab content */}
         <div className="flex-1 overflow-y-auto p-3">
-          {activeTab === 'toc' && (
-            outline.length > 0 ? (
-              <OutlineTree nodes={outline} depth={0} currentPage={currentPage} onSelect={handleSelectPage} />
+          {activeTab === 'toc' &&
+            (outline.length > 0 ? (
+              <OutlineTree
+                nodes={outline}
+                depth={0}
+                currentPage={currentPage}
+                onSelect={handleSelectPage}
+              />
             ) : (
-              <p className="text-xs text-fg-muted p-3 text-center">
-                No table of contents found in this PDF.
+              <p className="text-xs text-fg-muted p-6 text-center leading-relaxed">
+                No table of contents found in this PDF. Use Pages or Marks to jump around.
               </p>
-            )
-          )}
+            ))}
 
           {activeTab === 'thumbs' && (
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-2.5">
               {Array.from({ length: totalPages }, (_, i) => i + 1).map((p) => (
                 <ThumbnailItem
                   key={p}
@@ -292,21 +346,21 @@ export function ReaderSidebar({
                   onAddBookmark(bookmarkLabel.trim() || `Page ${currentPage}`);
                   setBookmarkLabel('');
                 }}
-                className="flex gap-1.5"
+                className="flex gap-2"
               >
                 <input
                   value={bookmarkLabel}
                   onChange={(e) => setBookmarkLabel(e.target.value)}
-                  placeholder={`Bookmark page ${currentPage}...`}
-                  className="input-field text-xs min-h-[36px] py-1.5"
+                  placeholder={`Label for page ${currentPage}...`}
+                  className="input-field text-xs min-h-[40px] py-1.5"
                 />
-                <button type="submit" className="btn-primary text-xs px-3 min-h-[36px] shrink-0">
+                <button type="submit" className="btn-primary text-xs px-3.5 min-h-[40px] shrink-0">
                   Add
                 </button>
               </form>
 
               {bookmarks.length === 0 ? (
-                <p className="text-xs text-fg-muted text-center py-4">No bookmarks yet.</p>
+                <p className="text-xs text-fg-muted text-center py-6">No bookmarks yet.</p>
               ) : (
                 <ul className="divide-y divide-border border-t border-border">
                   {bookmarks.map((bm) => (
@@ -314,17 +368,19 @@ export function ReaderSidebar({
                       <button
                         type="button"
                         onClick={() => handleSelectPage(bm.pageNumber)}
-                        className="text-left min-w-0 flex-1 hover:underline underline-offset-2"
+                        className="text-left min-w-0 flex-1 py-1 hover:underline underline-offset-2"
                       >
                         <div className="text-xs font-medium text-fg truncate">
                           {bm.label || `Page ${bm.pageNumber}`}
                         </div>
-                        <div className="text-[11px] text-fg-muted tabular-nums">Page {bm.pageNumber}</div>
+                        <div className="text-[11px] text-fg-muted tabular-nums mt-0.5">
+                          Page {bm.pageNumber}
+                        </div>
                       </button>
                       <button
                         type="button"
                         onClick={() => onDeleteBookmark(bm.id)}
-                        className="btn-icon min-w-[32px] min-h-[32px]"
+                        className="btn-icon min-w-[36px] min-h-[36px]"
                         aria-label="Delete bookmark"
                       >
                         <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
@@ -357,20 +413,20 @@ export function ReaderSidebar({
                 <button
                   type="submit"
                   disabled={!noteInput.trim()}
-                  className="btn-primary text-xs w-full min-h-[36px]"
+                  className="btn-primary text-xs w-full min-h-[40px]"
                 >
                   Save Note (Page {currentPage})
                 </button>
               </form>
 
               {notes.length === 0 ? (
-                <p className="text-xs text-fg-muted text-center py-4">No notes yet.</p>
+                <p className="text-xs text-fg-muted text-center py-6">No notes yet.</p>
               ) : (
                 <ul className="space-y-2.5">
                   {notes.map((n) => {
                     const isEditing = editingNoteId === n.id;
                     return (
-                      <li key={n.id} className="border border-border p-2.5 space-y-2">
+                      <li key={n.id} className="border border-border rounded-sm p-3 space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <button
                             type="button"
@@ -379,7 +435,7 @@ export function ReaderSidebar({
                           >
                             Page {n.pageNumber}
                           </button>
-                          <div className="flex items-center gap-0.5">
+                          <div className="flex items-center gap-0.5 -mr-1">
                             {isEditing ? (
                               <button
                                 type="button"
@@ -389,7 +445,7 @@ export function ReaderSidebar({
                                   }
                                   setEditingNoteId(null);
                                 }}
-                                className="btn-icon min-w-[28px] min-h-[28px]"
+                                className="btn-icon min-w-[32px] min-h-[32px]"
                                 aria-label="Save edited note"
                               >
                                 <Check className="w-3.5 h-3.5" />
@@ -401,19 +457,19 @@ export function ReaderSidebar({
                                   setEditingNoteId(n.id);
                                   setEditingContent(n.content);
                                 }}
-                                className="btn-icon min-w-[28px] min-h-[28px]"
+                                className="btn-icon min-w-[32px] min-h-[32px]"
                                 aria-label="Edit note"
                               >
-                                <Pencil className="w-3 h-3" />
+                                <Pencil className="w-3.5 h-3.5" />
                               </button>
                             )}
                             <button
                               type="button"
                               onClick={() => onDeleteNote(n.id)}
-                              className="btn-icon min-w-[28px] min-h-[28px]"
+                              className="btn-icon min-w-[32px] min-h-[32px]"
                               aria-label="Delete note"
                             >
-                              <Trash2 className="w-3 h-3" />
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </div>
@@ -426,7 +482,9 @@ export function ReaderSidebar({
                             className="input-field text-xs"
                           />
                         ) : (
-                          <p className="text-xs text-fg whitespace-pre-wrap leading-relaxed">{n.content}</p>
+                          <p className="text-xs text-fg whitespace-pre-wrap leading-relaxed">
+                            {n.content}
+                          </p>
                         )}
                       </li>
                     );
