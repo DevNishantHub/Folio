@@ -15,10 +15,35 @@ import type {
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
 export const API_BASE = RAW_BASE.replace(/\/+$/, '');
 
+const SESSION_TOKEN_KEY = 'folio_session_token';
 let csrfToken = '';
+let sessionToken = (() => {
+  try {
+    return localStorage.getItem(SESSION_TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
+})();
 
 export function setCSRFToken(token: string) {
   csrfToken = token;
+}
+
+export function getSessionToken(): string {
+  return sessionToken;
+}
+
+export function setSessionToken(token: string) {
+  sessionToken = token;
+  try {
+    if (token) {
+      localStorage.setItem(SESSION_TOKEN_KEY, token);
+    } else {
+      localStorage.removeItem(SESSION_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 export class ApiError extends Error {
@@ -40,6 +65,9 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   const method = (init.method ?? 'GET').toUpperCase();
 
+  if (sessionToken && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${sessionToken}`);
+  }
   if (csrfToken && method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
     headers.set('X-CSRF-Token', csrfToken);
   }
@@ -76,13 +104,39 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   // Auth
   me: async (): Promise<UserProfile> => {
-    const profile = await request<UserProfile>('/api/auth/me');
-    setCSRFToken(profile.csrfToken);
-    return profile;
+    try {
+      const profile = await request<UserProfile>('/api/auth/me');
+      setCSRFToken(profile.csrfToken);
+      return profile;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setSessionToken('');
+        setCSRFToken('');
+      }
+      throw err;
+    }
+  },
+  exchangeCode: async (
+    code: string
+  ): Promise<{ token: string; user: UserProfile; returnTo: string }> => {
+    const res = await request<{ token: string; user: UserProfile; returnTo: string }>(
+      '/api/auth/exchange',
+      {
+        method: 'POST',
+        body: JSON.stringify({ code }),
+      }
+    );
+    if (res.token) setSessionToken(res.token);
+    if (res.user?.csrfToken) setCSRFToken(res.user.csrfToken);
+    return res;
   },
   logout: async (): Promise<void> => {
-    await request('/api/auth/logout', { method: 'POST' });
-    setCSRFToken('');
+    try {
+      await request('/api/auth/logout', { method: 'POST' });
+    } finally {
+      setSessionToken('');
+      setCSRFToken('');
+    }
   },
   googleAuthUrl: (returnTo = '/'): string => {
     return apiUrl(`/api/auth/google?returnTo=${encodeURIComponent(returnTo)}`);

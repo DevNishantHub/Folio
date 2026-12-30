@@ -20,11 +20,14 @@ export function useAuth() {
     queryClient.setQueryData(['auth', 'me'], null);
   };
 
+  const authCheckFailed =
+    Boolean(query.error) && !(query.error instanceof ApiError && query.error.status === 401);
+
   return {
     user: query.data ?? null,
     isLoading: query.isLoading,
     isAuthenticated: Boolean(query.data),
-    error: query.error,
+    error: authCheckFailed ? query.error : null,
     refetch: query.refetch,
     logout,
   };

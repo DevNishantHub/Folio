@@ -6,6 +6,7 @@ import { useTheme } from './hooks/useTheme';
 import { AppShell } from './components/AppShell';
 import { ToastProvider } from './components/Toast';
 import { LoginPage } from './pages/LoginPage';
+import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { RecentPage } from './pages/RecentPage';
 import { CollectionsPage } from './pages/CollectionsPage';
@@ -25,7 +26,7 @@ function FullscreenLoader() {
 }
 
 export function App() {
-  const { user, isLoading, logout } = useAuth();
+  const { user, isLoading, error, logout } = useAuth();
   const { theme, setTheme, cycleTheme, invertPdfInDark, toggleInvertPdf } = useTheme();
 
   if (isLoading) {
@@ -38,8 +39,9 @@ export function App() {
         <Routes>
           <Route
             path="/login"
-            element={user ? <Navigate to="/" replace /> : <LoginPage />}
+            element={user ? <Navigate to="/" replace /> : <LoginPage authError={error instanceof Error ? error.message : null} />}
           />
+          <Route path="/auth/callback" element={<AuthCallbackPage />} />
 
           <Route
             path="/read/:bookId"

@@ -38,6 +38,7 @@ type Session struct {
 	UserID    string
 	CSRFToken string
 	ExpiresAt time.Time
+	ViaBearer bool
 }
 
 // UserProfile is returned by GET /api/auth/me (never contains tokens or credentials).
@@ -108,15 +109,19 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "Authentication required")
 			return
 		}
-		// Verify CSRF token header on cookie-authenticated mutations when provided or required.
-		switch r.Method {
-		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-			// Logout is allowed even if client lost CSRF token in memory after reload.
-			if r.URL.Path != "/api/auth/logout" {
-				headerToken := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
-				if headerToken == "" || subtle.ConstantTimeCompare([]byte(headerToken), []byte(sess.CSRFToken)) != 1 {
-					httpx.WriteError(w, http.StatusForbidden, "invalid_csrf", "Missing or invalid CSRF token")
-					return
+		// Verify CSRF token header on cookie-authenticated mutations.
+		// Requests authenticated via Authorization: Bearer are CSRF-immune because
+		// browsers never attach Bearer headers automatically on cross-site requests.
+		if !sess.ViaBearer {
+			switch r.Method {
+			case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+				// Logout is allowed even if client lost CSRF token in memory after reload.
+				if r.URL.Path != "/api/auth/logout" {
+					headerToken := strings.TrimSpace(r.Header.Get("X-CSRF-Token"))
+					if headerToken == "" || subtle.ConstantTimeCompare([]byte(headerToken), []byte(sess.CSRFToken)) != 1 {
+						httpx.WriteError(w, http.StatusForbidden, "invalid_csrf", "Missing or invalid CSRF token")
+						return
+					}
 				}
 			}
 		}
@@ -126,16 +131,22 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	})
 }
 
-// SessionFromRequest reads and validates the session cookie against PostgreSQL.
+// SessionFromRequest reads and validates the session from either an Authorization: Bearer
+// header or the HttpOnly session cookie against PostgreSQL.
 func (s *Service) SessionFromRequest(r *http.Request) (*Session, error) {
-	cookie, err := r.Cookie(SessionCookieName)
-	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		return nil, ErrUnauthenticated
+	rawToken := bearerTokenFromHeader(r)
+	viaBearer := rawToken != ""
+	if rawToken == "" {
+		cookie, err := r.Cookie(SessionCookieName)
+		if err != nil || strings.TrimSpace(cookie.Value) == "" {
+			return nil, ErrUnauthenticated
+		}
+		rawToken = cookie.Value
 	}
 
-	tokenHash := crypto.HashToken(cookie.Value)
+	tokenHash := crypto.HashToken(rawToken)
 	var sess Session
-	err = s.pool.QueryRow(r.Context(), `
+	err := s.pool.QueryRow(r.Context(), `
 		SELECT id, user_id, csrf_token, expires_at
 		FROM sessions
 		WHERE token_hash = $1 AND expires_at > NOW()
@@ -143,7 +154,16 @@ func (s *Service) SessionFromRequest(r *http.Request) (*Session, error) {
 	if err != nil {
 		return nil, ErrUnauthenticated
 	}
+	sess.ViaBearer = viaBearer
 	return &sess, nil
+}
+
+func bearerTokenFromHeader(r *http.Request) string {
+	authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(authHeader) > 7 && strings.EqualFold(authHeader[:7], "bearer ") {
+		return strings.TrimSpace(authHeader[7:])
+	}
+	return ""
 }
 
 // CreateSession inserts a new server-side session and returns the raw cookie token and Session.

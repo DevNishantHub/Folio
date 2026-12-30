@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { api } from '../services/api';
+import React, { useEffect, useState } from 'react';
+import { api, getSessionToken } from '../services/api';
 import type { Book } from '../types';
 
 interface BookCoverProps {
@@ -10,7 +10,8 @@ interface BookCoverProps {
 
 /**
  * Renders a cached/proxied cover image with graceful fallback to a refined
- * monochrome editorial typographic cover.
+ * monochrome editorial typographic cover. When browsers block third-party cookies,
+ * retries once using the Authorization: Bearer session token via fetch().
  */
 export const BookCover = React.memo(function BookCover({
   book,
@@ -18,6 +19,42 @@ export const BookCover = React.memo(function BookCover({
   compact = false,
 }: BookCoverProps) {
   const [failed, setFailed] = useState(false);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [triedBearer, setTriedBearer] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+    setTriedBearer(false);
+    setBlobUrl(null);
+  }, [book.id, book.coverVersion]);
+
+  useEffect(() => {
+    return () => {
+      if (blobUrl) URL.revokeObjectURL(blobUrl);
+    };
+  }, [blobUrl]);
+
+  const handleImgError = () => {
+    const token = getSessionToken();
+    if (!triedBearer && token) {
+      setTriedBearer(true);
+      fetch(api.bookCoverUrl(book.id, book.coverVersion), {
+        headers: { Authorization: `Bearer ${token}` },
+        credentials: 'include',
+      })
+        .then((res) => (res.ok ? res.blob() : null))
+        .then((blob) => {
+          if (blob && blob.size > 0) {
+            setBlobUrl(URL.createObjectURL(blob));
+          } else {
+            setFailed(true);
+          }
+        })
+        .catch(() => setFailed(true));
+      return;
+    }
+    setFailed(true);
+  };
 
   if (book.hasCover && !failed) {
     return (
@@ -25,11 +62,11 @@ export const BookCover = React.memo(function BookCover({
         className={`relative aspect-[2/3] w-full overflow-hidden bg-surface-muted border border-border book-cover-frame ${className}`}
       >
         <img
-          src={api.bookCoverUrl(book.id, book.coverVersion)}
+          src={blobUrl ?? api.bookCoverUrl(book.id, book.coverVersion)}
           alt={`Cover of ${book.title}`}
           loading="lazy"
           decoding="async"
-          onError={() => setFailed(true)}
+          onError={handleImgError}
           className="h-full w-full object-cover"
         />
       </div>

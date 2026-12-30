@@ -12,10 +12,14 @@ const ERROR_MESSAGES: Record<string, string> = {
   session_failed: 'Could not create your session. Please try again.',
 };
 
-export function LoginPage() {
+export function LoginPage({ authError = null }: { authError?: string | null }) {
   const [params] = useSearchParams();
   const errCode = params.get('error');
-  const errMessage = errCode ? ERROR_MESSAGES[errCode] ?? 'Authentication failed. Please try again.' : null;
+  const errMessage = errCode
+    ? ERROR_MESSAGES[errCode] ?? 'Authentication failed. Please try again.'
+    : authError
+      ? `Unable to reach the server to verify your session (${authError}). Check VITE_API_BASE_URL and CORS settings.`
+      : null;
 
   return (
     <div className="min-h-[100dvh] bg-bg text-fg flex flex-col justify-between px-5 py-8 sm:px-8 pt-safe pb-safe">

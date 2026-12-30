@@ -155,19 +155,86 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Create a short-lived single-use exchange code so cross-origin SPAs work even when
+	// browsers (Safari/iOS, Brave, Firefox ETP, Chrome Incognito) block third-party cookies.
+	rawCode, err := crypto.RandomToken(32)
+	if err != nil {
+		h.logger.Error("generate auth exchange code", "err", err)
+		redirectErr("session_failed")
+		return
+	}
+	safeReturn := httpx.SafeReturnPath(returnTo)
+	_, err = h.service.pool.Exec(r.Context(), `
+		INSERT INTO auth_exchange_codes (code_hash, user_id, return_to, expires_at)
+		VALUES ($1, $2, $3, $4)
+	`, crypto.HashToken(rawCode), userID, safeReturn, time.Now().Add(2*time.Minute))
+	if err != nil {
+		h.logger.Error("store auth exchange code", "err", err)
+		redirectErr("session_failed")
+		return
+	}
+	_, _ = h.service.pool.Exec(r.Context(), `DELETE FROM auth_exchange_codes WHERE expires_at < NOW()`)
+
+	// Also set the HttpOnly cookie for cookie-friendly / same-site browsers.
+	if rawSession, sess, cErr := h.service.CreateSession(r.Context(), userID); cErr == nil {
+		h.service.SetSessionCookie(w, rawSession, sess.ExpiresAt)
+	}
+
+	callbackURL := frontendBase + "/auth/callback?code=" + url.QueryEscape(rawCode) + "&returnTo=" + url.QueryEscape(safeReturn)
+	http.Redirect(w, r, callbackURL, http.StatusFound)
+}
+
+// ExchangeCode handles POST /api/auth/exchange.
+// Atomically consumes a short-lived single-use code, sets the HttpOnly cookie,
+// and returns a revocable opaque session token for browsers blocking third-party cookies.
+func (h *Handlers) ExchangeCode(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := httpx.DecodeJSON(w, r, &req, 4*1024); err != nil || strings.TrimSpace(req.Code) == "" {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "Exchange code is required")
+		return
+	}
+
+	var userID, returnTo string
+	err := h.service.pool.QueryRow(r.Context(), `
+		DELETE FROM auth_exchange_codes
+		WHERE code_hash = $1 AND expires_at > NOW()
+		RETURNING user_id, return_to
+	`, crypto.HashToken(strings.TrimSpace(req.Code))).Scan(&userID, &returnTo)
+	if err != nil {
+		httpx.WriteError(w, http.StatusUnauthorized, "invalid_code", "Sign-in code is invalid or expired")
+		return
+	}
+
 	rawSession, sess, err := h.service.CreateSession(r.Context(), userID)
 	if err != nil {
-		h.logger.Error("create session", "err", err)
-		redirectErr("session_failed")
+		h.logger.Error("create session during exchange", "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to create session")
+		return
+	}
+
+	profile, err := h.service.GetUserProfile(r.Context(), sess)
+	if err != nil {
+		h.logger.Error("load profile during exchange", "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to load user profile")
 		return
 	}
 
 	h.service.SetSessionCookie(w, rawSession, sess.ExpiresAt)
-	http.Redirect(w, r, frontendBase+httpx.SafeReturnPath(returnTo), http.StatusFound)
+	w.Header().Set("Cache-Control", "no-store")
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{
+		"token":    rawSession,
+		"user":     profile,
+		"returnTo": httpx.SafeReturnPath(returnTo),
+	})
 }
 
 // Logout handles POST /api/auth/logout.
 func (h *Handlers) Logout(w http.ResponseWriter, r *http.Request) {
+	if bearer := bearerTokenFromHeader(r); bearer != "" {
+		_ = h.service.DeleteSession(r.Context(), bearer)
+	}
 	if cookie, err := r.Cookie(SessionCookieName); err == nil {
 		_ = h.service.DeleteSession(r.Context(), cookie.Value)
 	}

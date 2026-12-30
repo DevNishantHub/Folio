@@ -1,6 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import { getSessionToken } from '../services/api';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -24,9 +25,11 @@ export interface ExtractedPdfMetadata {
  * the byte ranges needed for the current view.
  */
 export function openPdfStream(url: string) {
+  const token = getSessionToken();
   return pdfjsLib.getDocument({
     url,
     withCredentials: true,
+    httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
     disableAutoFetch: true,
     disableStream: false,
     rangeChunkSize: 131072, // 128 KiB range chunks — fast on mobile & gentle on Drive API

@@ -94,6 +94,7 @@ func main() {
 	// Public OAuth endpoints
 	r.Get("/api/auth/google", authHandlers.StartGoogleOAuth)
 	r.Get("/api/auth/google/callback", authHandlers.GoogleCallback)
+	r.With(middleware.OriginCheck(cfg.AllowedOrigins)).Post("/api/auth/exchange", authHandlers.ExchangeCode)
 
 	// Protected API routes
 	r.Group(func(pr chi.Router) {
