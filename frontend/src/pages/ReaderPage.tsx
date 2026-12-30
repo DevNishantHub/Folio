@@ -853,7 +853,9 @@ export function ReaderPage({
       if (swipeRef.current && e.changedTouches.length === 1) {
         const s = swipeRef.current;
         swipeRef.current = null;
-        if (s.canSwipe) {
+        // Don't flip pages while dragging mobile text selection handles.
+        const hasSelection = Boolean(window.getSelection()?.toString());
+        if (s.canSwipe && !hasSelection) {
           const dx = e.changedTouches[0].clientX - s.x;
           const dy = e.changedTouches[0].clientY - s.y;
           if (Math.abs(dx) >= 55 && Math.abs(dy) <= 45 && Math.abs(dx) > Math.abs(dy) * 1.4) {
@@ -892,6 +894,11 @@ export function ReaderPage({
       if ((e.target as HTMLElement).closest('button, a, input, textarea')) return;
       if (displayOpen) {
         setDisplayOpen(false);
+        return;
+      }
+      // Don't toggle toolbars or turn pages when finishing a text selection drag.
+      const sel = window.getSelection();
+      if (sel && sel.toString().trim().length > 0) {
         return;
       }
       const viewport = viewportRef.current;

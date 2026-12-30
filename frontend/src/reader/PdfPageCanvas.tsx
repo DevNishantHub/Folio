@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+import { TextLayer, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
 import { isCancelledRenderError } from './pdfEngine';
 
 // Stay safely under iOS Safari's 16,777,216 px (4096x4096) hard canvas cap so
@@ -51,6 +51,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   className = '',
 }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
   const hasBitmapRef = useRef(false);
   const lastRenderedWidthRef = useRef(0);
   const lastRenderedRotationRef = useRef(0);
@@ -68,6 +69,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
     if (!active) {
       if (hasBitmapRef.current) {
         releaseCanvas(visibleCanvas);
+        if (textLayerRef.current) textLayerRef.current.innerHTML = '';
         hasBitmapRef.current = false;
         lastRenderedWidthRef.current = 0;
         lastRenderedRotationRef.current = 0;
@@ -88,6 +90,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
 
     let cancelled = false;
     let renderTask: RenderTask | null = null;
+    let textLayerTask: TextLayer | null = null;
     let scratchCanvas: HTMLCanvasElement | null = null;
     let timerId: number | null = null;
 
@@ -167,6 +170,20 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           lastRenderedRotationRef.current = normalizedRot;
           setHasBitmap(true);
         }
+
+        // Render PDF.js TextLayer aligned pixel-for-pixel above canvas for text selection & copy.
+        const tlContainer = textLayerRef.current;
+        if (tlContainer && !cancelled) {
+          const textViewport = loadedPage.getViewport({ scale: cssScale, rotation: targetRotation });
+          tlContainer.innerHTML = '';
+          tlContainer.style.setProperty('--scale-factor', String(cssScale));
+          textLayerTask = new TextLayer({
+            textContentSource: loadedPage.streamTextContent(),
+            container: tlContainer,
+            viewport: textViewport,
+          });
+          await textLayerTask.render();
+        }
       } catch (err) {
         if (!cancelled && !isCancelledRenderError(err)) {
           // Only show the error overlay if we have no usable bitmap to display.
@@ -200,6 +217,13 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
           // ignore
         }
       }
+      if (textLayerTask) {
+        try {
+          textLayerTask.cancel();
+        } catch {
+          // ignore
+        }
+      }
       releaseCanvas(scratchCanvas);
       scratchCanvas = null;
     };
@@ -208,15 +232,17 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   // Ensure backing store memory is freed cleanly when component unmounts.
   useEffect(() => {
     const canvas = canvasRef.current;
+    const tl = textLayerRef.current;
     return () => {
       releaseCanvas(canvas);
+      if (tl) tl.innerHTML = '';
       hasBitmapRef.current = false;
     };
   }, []);
 
   return (
     <div
-      className={`relative bg-white shrink-0 select-none overflow-hidden ${className}`}
+      className={`relative bg-white shrink-0 overflow-hidden ${className}`}
       style={{
         width: `${safeWidth}px`,
         height: `${safeHeight}px`,
@@ -225,13 +251,16 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       {/* Always scaled to fill the page box seamlessly so old pixels stay visible during zoom */}
       <canvas
         ref={canvasRef}
-        className="pdf-canvas w-full h-full"
+        className="pdf-canvas w-full h-full pointer-events-none"
         style={{ opacity: hasBitmap ? 1 : 0 }}
       />
 
+      {/* Transparent aligned text runs for desktop drag-select & mobile long-press copy */}
+      <div ref={textLayerRef} className="textLayer" />
+
       {!hasBitmap && !failed && (
         <div
-          className="absolute inset-0 flex items-center justify-center bg-surface text-[11px] text-fg-muted"
+          className="absolute inset-0 z-10 flex items-center justify-center bg-surface text-[11px] text-fg-muted"
           aria-hidden="true"
         >
           {active ? `Page ${pageNumber}` : ''}
@@ -239,7 +268,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
       )}
 
       {failed && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-surface p-4 text-center">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 bg-surface p-4 text-center">
           <span className="text-xs text-fg-secondary">Failed to render page {pageNumber}</span>
           <button
             type="button"
