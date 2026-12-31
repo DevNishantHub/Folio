@@ -10,6 +10,7 @@ import {
   type OutlineNode,
   type PDFDocumentProxy,
 } from './pdfEngine';
+import { savedPdf } from '../lib/offline';
 
 /** Streams the PDF and exposes its outline, page ratios and load state. */
 export function usePdfDocument(bookId: string | undefined) {
@@ -37,7 +38,10 @@ export function usePdfDocument(bookId: string | undefined) {
     setPdfError(null);
     setLoadProgress(0);
 
-    loadingTask = openPdfStream(api.bookContentUrl(bookId));
+    const open = async () => {
+      const saved = await savedPdf(bookId).catch(() => null);
+      if (!active) return;
+      loadingTask = openPdfStream(api.bookContentUrl(bookId), saved ?? undefined);
     loadingTask.onProgress = (p: { loaded: number; total: number }) => {
       if (!active || !p.total) return;
       setLoadProgress(Math.min(100, Math.round((p.loaded / p.total) * 100)));
@@ -104,6 +108,8 @@ export function usePdfDocument(bookId: string | undefined) {
         const message = err instanceof Error ? err.message : 'Unable to open PDF.';
         setPdfError(message);
       });
+    };
+    void open();
 
     return () => {
       active = false;

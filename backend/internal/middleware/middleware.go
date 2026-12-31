@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/booksgravity/bookreader/backend/internal/httpx"
+	chimw "github.com/go-chi/chi/v5/middleware"
 )
 
 // SecurityHeaders applies baseline HTTP security headers to every response.
@@ -122,6 +123,8 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
+			// Lets a user-reported failure be matched to its log line.
+			w.Header().Set("X-Request-ID", chimw.GetReqID(r.Context()))
 			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(sw, r)
 
@@ -130,7 +133,12 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				return
 			}
 
-			logger.Info("http_request",
+			level := slog.LevelInfo
+			if sw.status >= 500 {
+				level = slog.LevelError
+			}
+			logger.Log(r.Context(), level, "http_request",
+				"request_id", chimw.GetReqID(r.Context()),
 				"method", r.Method,
 				"path", r.URL.Path,
 				"remote_addr", r.RemoteAddr,

@@ -112,6 +112,7 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
           Self-hosted, monochrome edition
         </footer>
       </div>
+      <a href="/privacy" className="text-xs underline text-fg-muted">Privacy</a>
     </div>
   );
 }

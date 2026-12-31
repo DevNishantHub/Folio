@@ -132,6 +132,12 @@ func (c *Client) GetFile(ctx context.Context, userID, fileID string) (*File, err
 // Depth and folder count are bounded to prevent runaway traversals on huge Drives.
 // truncated is true when a limit stopped the scan, so the result is incomplete.
 func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdfs []DiscoveredPDF, truncated bool, err error) {
+	pdfs, _, truncated, err = c.Walk(ctx, userID, rootFolderID)
+	return pdfs, truncated, err
+}
+
+// Walk is WalkPDFs that also returns every scanned folder ID and its path.
+func (c *Client) Walk(ctx context.Context, userID, rootFolderID string) (pdfs []DiscoveredPDF, folders map[string]string, truncated bool, err error) {
 	const (
 		maxDepth   = 8
 		maxFolders = 1000
@@ -142,6 +148,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
 		depth    int
 	}
 
+	folders = map[string]string{}
 	queue := []queueItem{{folderID: rootFolderID, path: "/", depth: 0}}
 	visited := map[string]struct{}{rootFolderID: {}}
 	processed := 0
@@ -153,10 +160,11 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
 		}
 		processed++
 		if err := ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, nil, false, err
 		}
 		cur := queue[0]
 		queue = queue[1:]
+		folders[cur.folderID] = cur.path
 
 		escaped := escapeQueryValue(cur.folderID)
 		q := fmt.Sprintf("'%s' in parents and (mimeType = '%s' or mimeType = '%s') and trashed = false",
@@ -171,7 +179,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
 				pageToken,
 			)
 			if err != nil {
-				return nil, false, err
+				return nil, nil, false, err
 			}
 
 			for _, item := range items {
@@ -211,7 +219,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
 			pageToken = nextToken
 		}
 	}
-	return pdfs, truncated, nil
+	return pdfs, folders, truncated, nil
 }
 
 // OpenMedia streams a PDF file from Google Drive, forwarding Range and conditional headers.

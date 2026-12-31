@@ -4,6 +4,7 @@ import type {
   BooksResponse,
   Collection,
   DriveFolder,
+  Highlight,
   HistoryEntry,
   Note,
   ReadingProgress,
@@ -11,6 +12,8 @@ import type {
   SyncResult,
   UserProfile,
 } from '../types';
+import * as offline from '../lib/offline';
+import type { Rect } from '../lib/geometry';
 import { clearVerifier, createChallenge, readVerifier } from '../lib/pkce';
 
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
@@ -116,8 +119,15 @@ export const api = {
     try {
       const profile = await request<UserProfile>('/api/auth/me');
       setCSRFToken(profile.csrfToken);
+      await offline.rememberProfile(profile);
+      void api.flushProgress();
       return profile;
     } catch (err) {
+      const cached = offline.cachedProfile<UserProfile>();
+      if (offline.isNetworkError(err) && cached) {
+        setCSRFToken(cached.csrfToken);
+        return cached;
+      }
       if (err instanceof ApiError && err.status === 401) {
         setSessionToken('');
         setCSRFToken('');
@@ -146,6 +156,50 @@ export const api = {
     } finally {
       setSessionToken('');
       setCSRFToken('');
+      await offline.clearOfflineData();
+    }
+  },
+  deleteAccount: async (): Promise<void> => {
+    await request('/api/account', { method: 'DELETE' });
+    setSessionToken('');
+    setCSRFToken('');
+    await offline.clearOfflineData();
+  },
+  getStats: (tz: string) =>
+    request<{
+      currentStreak: number;
+      longestStreak: number;
+      daysRead: number;
+      finished: { bookId: string; title: string; finishedAt: string }[];
+    }>(`/api/reading/stats?tz=${encodeURIComponent(tz)}`),
+  listHighlights: (bookId: string) =>
+    request<{ highlights: Highlight[] }>(`/api/books/${bookId}/highlights`),
+  createHighlight: (bookId: string, pageNumber: number, rects: Rect[], selectedText: string) =>
+    request<Highlight>(`/api/books/${bookId}/highlights`, {
+      method: 'POST',
+      body: JSON.stringify({ pageNumber, rects, selectedText }),
+    }),
+  updateHighlight: (id: string, note: string) =>
+    request(`/api/highlights/${id}`, { method: 'PATCH', body: JSON.stringify({ note }) }),
+  deleteHighlight: (id: string) => request(`/api/highlights/${id}`, { method: 'DELETE' }),
+  saveOffline: async (book: Book) =>
+    offline.saveBook(book.id, book, apiUrl(`/api/books/${book.id}/content`),
+      sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
+  flushProgress: async () => {
+    for (const [bookId, p] of Object.entries(offline.pendingProgress())) {
+      try {
+        // Another device may have read further since this was queued.
+        const server = await request<ReadingProgress>(`/api/books/${bookId}/progress`);
+        if (server.percentage === 0 || server.updatedAt < p.at) {
+          await request(`/api/books/${bookId}/progress`, {
+            method: 'PUT',
+            body: JSON.stringify({ currentPage: p.currentPage, totalPages: p.totalPages }),
+          });
+        }
+        offline.setPending(bookId, null);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) offline.setPending(bookId, null);
+      }
     }
   },
   startGoogleLogin: async (returnTo = '/'): Promise<void> => {
@@ -186,7 +240,12 @@ export const api = {
   listBookFolders: () => request<{ folders: string[] }>('/api/books/folders'),
   recentBooks: (limit = 10) =>
     request<{ books: Book[] }>(`/api/books/recent?limit=${limit}`),
-  getBook: (id: string) => request<Book>(`/api/books/${id}`),
+  getBook: (id: string) =>
+    request<Book>(`/api/books/${id}`).catch(async (err) => {
+      const saved = offline.isNetworkError(err) ? await offline.savedBook<Book>(id) : null;
+      if (!saved) throw err;
+      return saved;
+    }),
   updateBook: (
     id: string,
     payload: Partial<Pick<Book, 'title' | 'author' | 'subject' | 'description' | 'pageCount'>> & {
@@ -197,7 +256,21 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  syncBooks: () => request<SyncResult>('/api/books/sync', { method: 'POST' }),
+  // Sync runs in the background on the server; poll until it ends.
+  syncBooks: async (): Promise<SyncResult> => {
+    type Job = { running: boolean; result?: SyncResult; error?: string; message?: string; status?: number };
+    let job = await request<Job>('/api/books/sync', { method: 'POST' });
+    while (job.running) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      job = await request<Job>('/api/books/sync');
+    }
+    if (job.result) return job.result;
+    throw new ApiError(
+      job.status ?? 502,
+      job.error ?? 'sync_failed',
+      job.message ?? 'Sync was interrupted. Please try again.'
+    );
+  },
   bookContentUrl: (id: string) => apiUrl(`/api/books/${id}/content`),
   bookCoverUrl: (id: string, version?: string) =>
     apiUrl(`/api/books/${id}/cover${version ? `?v=${encodeURIComponent(version)}` : ''}`),
@@ -209,7 +282,13 @@ export const api = {
     }),
 
   // Reading Progress
-  getProgress: (bookId: string) => request<ReadingProgress>(`/api/books/${bookId}/progress`),
+  getProgress: (bookId: string) =>
+    request<ReadingProgress>(`/api/books/${bookId}/progress`).catch(async (err) => {
+      const saved = offline.isNetworkError(err) ? await offline.savedBook<Book>(bookId) : null;
+      if (!saved) throw err;
+      const p = offline.pendingProgress()[bookId];
+      return { bookId, currentPage: p?.currentPage ?? saved.currentPage } as ReadingProgress;
+    }),
   saveProgress: (
     bookId: string,
     payload: { currentPage: number; totalPages: number; scrollOffset?: number; logHistory?: boolean },
@@ -219,6 +298,15 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
       keepalive,
+    }).catch((err) => {
+      if (offline.isNetworkError(err)) {
+        offline.setPending(bookId, {
+          currentPage: payload.currentPage,
+          totalPages: payload.totalPages,
+          at: new Date().toISOString(),
+        });
+      }
+      throw err;
     }),
   getHistory: (limit = 30) =>
     request<{ history: HistoryEntry[] }>(`/api/reading/history?limit=${limit}`),

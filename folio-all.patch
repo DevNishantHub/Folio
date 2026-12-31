@@ -1,0 +1,2704 @@
+diff --git a/.env.example b/.env.example
+index 02c7322..cb62ad6 100644
+--- a/.env.example
++++ b/.env.example
+@@ -49,3 +49,6 @@ GOOGLE_REDIRECT_URL=http://localhost:8080/api/auth/google/callback
+ VITE_API_BASE_URL=
+ # "true" only when frontend and API share a site (custom domain).
+ VITE_COOKIE_ONLY=false
++
++# Optional: Slack or Discord webhook that receives server errors.
++ERROR_WEBHOOK_URL=
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 0f0203e..125c8aa 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -46,4 +46,6 @@ jobs:
+       - run: npm ci
+       - run: npm test
+       - run: npm run build
++      - run: npx playwright install --with-deps chromium
++      - run: npm run test:e2e
+       - run: npm audit --audit-level=high
+diff --git a/.gitignore b/.gitignore
+index e5a8d5f..1be84cc 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -27,3 +27,5 @@ Thumbs.db
+ # Local temp data
+ tmp/
+ *.log
++test-results/
++playwright-report/
+diff --git a/backend/cmd/server/main.go b/backend/cmd/server/main.go
+index f1807e9..8f1865c 100644
+--- a/backend/cmd/server/main.go
++++ b/backend/cmd/server/main.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/booksgravity/bookreader/backend/internal/crypto"
+ 	"github.com/booksgravity/bookreader/backend/internal/database"
+ 	"github.com/booksgravity/bookreader/backend/internal/drive"
++	"github.com/booksgravity/bookreader/backend/internal/errreport"
+ 	"github.com/booksgravity/bookreader/backend/internal/httpx"
+ 	"github.com/booksgravity/bookreader/backend/internal/middleware"
+ 	"github.com/booksgravity/bookreader/backend/internal/reader"
+@@ -32,7 +33,9 @@ func main() {
+ 		os.Exit(1)
+ 	}
+ 
+-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
++	logger := slog.New(errreport.Wrap(
++		slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}),
++		os.Getenv("ERROR_WEBHOOK_URL")))
+ 	slog.SetDefault(logger)
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -111,6 +114,12 @@ func main() {
+ 		// Auth
+ 		pr.Post("/api/auth/logout", authHandlers.Logout)
+ 		pr.Get("/api/auth/me", authHandlers.Me)
++		pr.Delete("/api/account", authHandlers.DeleteAccount)
++		pr.Get("/api/reading/stats", readerHandlers.Stats)
++		pr.Get("/api/books/{id}/highlights", bookmarkHandlers.ListHighlights)
++		pr.Post("/api/books/{id}/highlights", bookmarkHandlers.CreateHighlight)
++		pr.Patch("/api/highlights/{id}", bookmarkHandlers.UpdateHighlight)
++		pr.Delete("/api/highlights/{id}", bookmarkHandlers.DeleteHighlight)
+ 
+ 		// Google Drive folder selection
+ 		pr.Get("/api/drive/folders", driveHandlers.ListFolders)
+@@ -121,6 +130,7 @@ func main() {
+ 		pr.Get("/api/books/folders", booksHandlers.Folders)
+ 		pr.Get("/api/books/recent", booksHandlers.Recent)
+ 		pr.Post("/api/books/sync", booksHandlers.Sync)
++		pr.Get("/api/books/sync", booksHandlers.SyncStatus)
+ 		pr.Get("/api/books/{id}", booksHandlers.Get)
+ 		pr.Patch("/api/books/{id}", booksHandlers.Update)
+ 		pr.Get("/api/books/{id}/content", booksHandlers.StreamContent)
+diff --git a/backend/internal/auth/delete.go b/backend/internal/auth/delete.go
+new file mode 100644
+index 0000000..1e3c5e7
+--- /dev/null
++++ b/backend/internal/auth/delete.go
+@@ -0,0 +1,46 @@
++package auth
++
++import (
++	"context"
++	"net/http"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/booksgravity/bookreader/backend/internal/httpx"
++)
++
++const googleRevokeURL = "https://oauth2.googleapis.com/revoke"
++
++// revokeGoogle withdraws Drive access. Failure must not block account deletion.
++func (s *Service) revokeGoogle(ctx context.Context, userID string) {
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	token, err := s.ValidAccessToken(ctx, userID, false)
++	if err != nil {
++		return
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, googleRevokeURL,
++		strings.NewReader(url.Values{"token": {token}}.Encode()))
++	if err != nil {
++		return
++	}
++	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
++	if resp, err := s.oauthHTTP.Do(req); err == nil {
++		resp.Body.Close()
++	}
++}
++
++// DeleteAccount handles DELETE /api/account. Related rows cascade.
++func (h *Handlers) DeleteAccount(w http.ResponseWriter, r *http.Request) {
++	sess, _ := FromContext(r.Context())
++	h.service.revokeGoogle(r.Context(), sess.UserID)
++	if _, err := h.service.pool.Exec(r.Context(), `DELETE FROM users WHERE id = $1`, sess.UserID); err != nil {
++		h.logger.Error("delete account", "err", err)
++		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to delete account")
++		return
++	}
++	h.service.forgetAccessToken(sess.UserID)
++	h.service.ClearSessionCookie(w)
++	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"deleted": true})
++}
+diff --git a/backend/internal/bookmarks/highlights.go b/backend/internal/bookmarks/highlights.go
+new file mode 100644
+index 0000000..cd695bb
+--- /dev/null
++++ b/backend/internal/bookmarks/highlights.go
+@@ -0,0 +1,149 @@
++package bookmarks
++
++import (
++	"net/http"
++	"strings"
++	"time"
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/httpx"
++	"github.com/go-chi/chi/v5"
++)
++
++// Rect is a highlighted area as fractions of the unrotated page.
++type Rect struct {
++	X float64 `json:"x"`
++	Y float64 `json:"y"`
++	W float64 `json:"w"`
++	H float64 `json:"h"`
++}
++
++// Highlight is marked text with an optional note.
++type Highlight struct {
++	ID           string    `json:"id"`
++	PageNumber   int       `json:"pageNumber"`
++	Rects        []Rect    `json:"rects"`
++	SelectedText string    `json:"selectedText"`
++	Note         string    `json:"note"`
++	CreatedAt    time.Time `json:"createdAt"`
++}
++
++func validRects(rects []Rect) bool {
++	if len(rects) == 0 || len(rects) > 200 {
++		return false
++	}
++	for _, r := range rects {
++		for _, v := range []float64{r.X, r.Y, r.W, r.H} {
++			if v < 0 || v > 1 {
++				return false
++			}
++		}
++	}
++	return true
++}
++
++func (h *Handlers) fail(w http.ResponseWriter, msg string, err error) {
++	h.logger.Error(msg, "err", err)
++	httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Highlight request failed")
++}
++
++// ListHighlights handles GET /api/books/{id}/highlights.
++func (h *Handlers) ListHighlights(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	bookID := chi.URLParam(r, "id")
++	if !httpx.IsValidUUID(bookID) {
++		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid book ID")
++		return
++	}
++	rows, err := h.pool.Query(r.Context(), `
++		SELECT id, page_number, rects, selected_text, note, created_at FROM highlights
++		WHERE user_id = $1 AND book_id = $2 ORDER BY page_number, created_at`, sess.UserID, bookID)
++	if err != nil {
++		h.fail(w, "list highlights", err)
++		return
++	}
++	defer rows.Close()
++	list := []Highlight{}
++	for rows.Next() {
++		var x Highlight
++		if err := rows.Scan(&x.ID, &x.PageNumber, &x.Rects, &x.SelectedText, &x.Note, &x.CreatedAt); err != nil {
++			h.fail(w, "scan highlight", err)
++			return
++		}
++		list = append(list, x)
++	}
++	if err := rows.Err(); err != nil {
++		h.fail(w, "list highlights", err)
++		return
++	}
++	httpx.WriteJSON(w, http.StatusOK, map[string]any{"highlights": list})
++}
++
++// CreateHighlight handles POST /api/books/{id}/highlights.
++func (h *Handlers) CreateHighlight(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	bookID := chi.URLParam(r, "id")
++	var x Highlight
++	var req struct {
++		PageNumber   int    `json:"pageNumber"`
++		Rects        []Rect `json:"rects"`
++		SelectedText string `json:"selectedText"`
++	}
++	if !httpx.IsValidUUID(bookID) || httpx.DecodeJSON(w, r, &req, 64*1024) != nil ||
++		req.PageNumber < 1 || req.PageNumber > 50000 || !validRects(req.Rects) ||
++		strings.TrimSpace(req.SelectedText) == "" || len(req.SelectedText) > 10000 {
++		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "Invalid highlight")
++		return
++	}
++	// Inserting through books enforces ownership.
++	err := h.pool.QueryRow(r.Context(), `
++		INSERT INTO highlights (user_id, book_id, page_number, rects, selected_text)
++		SELECT user_id, id, $3, $4, $5 FROM books WHERE id = $1 AND user_id = $2 AND is_deleted = FALSE
++		RETURNING id, page_number, rects, selected_text, note, created_at`,
++		bookID, sess.UserID, req.PageNumber, req.Rects, strings.TrimSpace(req.SelectedText)).
++		Scan(&x.ID, &x.PageNumber, &x.Rects, &x.SelectedText, &x.Note, &x.CreatedAt)
++	if err != nil {
++		h.fail(w, "create highlight", err)
++		return
++	}
++	httpx.WriteJSON(w, http.StatusCreated, x)
++}
++
++// UpdateHighlight handles PATCH /api/highlights/{id}.
++func (h *Handlers) UpdateHighlight(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	id := chi.URLParam(r, "id")
++	var req struct {
++		Note string `json:"note"`
++	}
++	if !httpx.IsValidUUID(id) || httpx.DecodeJSON(w, r, &req, 64*1024) != nil || len(req.Note) > 10000 {
++		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", "Invalid note")
++		return
++	}
++	tag, err := h.pool.Exec(r.Context(), `UPDATE highlights SET note = $1 WHERE id = $2 AND user_id = $3`,
++		strings.TrimSpace(req.Note), id, sess.UserID)
++	if err != nil {
++		h.fail(w, "update highlight", err)
++		return
++	}
++	if tag.RowsAffected() == 0 {
++		httpx.WriteError(w, http.StatusNotFound, "not_found", "Highlight not found")
++		return
++	}
++	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
++}
++
++// DeleteHighlight handles DELETE /api/highlights/{id}.
++func (h *Handlers) DeleteHighlight(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	id := chi.URLParam(r, "id")
++	if !httpx.IsValidUUID(id) {
++		httpx.WriteError(w, http.StatusBadRequest, "invalid_id", "Invalid highlight ID")
++		return
++	}
++	if _, err := h.pool.Exec(r.Context(), `DELETE FROM highlights WHERE id = $1 AND user_id = $2`, id, sess.UserID); err != nil {
++		h.fail(w, "delete highlight", err)
++		return
++	}
++	httpx.WriteJSON(w, http.StatusOK, map[string]bool{"deleted": true})
++}
+diff --git a/backend/internal/books/handlers.go b/backend/internal/books/handlers.go
+index 0cfce9d..6af0767 100644
+--- a/backend/internal/books/handlers.go
++++ b/backend/internal/books/handlers.go
+@@ -21,11 +21,12 @@ type Handlers struct {
+ 	service *Service
+ 	drive   *drive.Client
+ 	logger  *slog.Logger
++	jobs    *syncJobs
+ }
+ 
+ // NewHandlers constructs books HTTP handlers.
+ func NewHandlers(service *Service, driveClient *drive.Client, logger *slog.Logger) *Handlers {
+-	return &Handlers{service: service, drive: driveClient, logger: logger}
++	return &Handlers{service: service, drive: driveClient, logger: logger, jobs: newSyncJobs(service.Sync)}
+ }
+ 
+ // List handles GET /api/books.
+@@ -155,27 +156,6 @@ func (h *Handlers) Update(w http.ResponseWriter, r *http.Request) {
+ 	httpx.WriteJSON(w, http.StatusOK, book)
+ }
+ 
+-// Sync handles POST /api/books/sync.
+-func (h *Handlers) Sync(w http.ResponseWriter, r *http.Request) {
+-	sess, _ := auth.FromContext(r.Context())
+-	res, err := h.service.Sync(r.Context(), sess.UserID)
+-	if err != nil {
+-		switch {
+-		case errors.Is(err, auth.ErrNoGoogleAccount):
+-			httpx.WriteError(w, http.StatusBadRequest, "drive_not_connected", "Connect your Google account first")
+-		case errors.Is(err, ErrFolderNotSelected):
+-			httpx.WriteError(w, http.StatusBadRequest, "folder_not_selected", "Select a Google Drive library folder first")
+-		case errors.Is(err, auth.ErrReauthRequired):
+-			httpx.WriteError(w, http.StatusUnauthorized, "drive_reauth_required", "Google session expired. Please reconnect your account.")
+-		default:
+-			h.logger.Error("sync books", "err", err, "user_id", sess.UserID)
+-			httpx.WriteError(w, http.StatusBadGateway, "sync_failed", "Failed to synchronize books from Google Drive")
+-		}
+-		return
+-	}
+-	httpx.WriteJSON(w, http.StatusOK, res)
+-}
+-
+ // GetCover handles GET /api/books/:id/cover.
+ // Serves locally cached generated thumbnail bytes if available, otherwise proxies
+ // the Google Drive thumbnail securely without exposing Drive URLs to the client.
+diff --git a/backend/internal/books/incremental.go b/backend/internal/books/incremental.go
+new file mode 100644
+index 0000000..2dad9bc
+--- /dev/null
++++ b/backend/internal/books/incremental.go
+@@ -0,0 +1,92 @@
++package books
++
++import (
++	"context"
++	"log/slog"
++	"time"
++
++	"github.com/booksgravity/bookreader/backend/internal/drive"
++)
++
++// A periodic full walk repairs anything the changes feed did not report.
++const fullSyncEvery = 24 * time.Hour
++
++func (s *Service) saveSyncState(ctx context.Context, userID, root, token string, folders map[string]string) {
++	var err error
++	if token == "" {
++		_, err = s.pool.Exec(ctx, `DELETE FROM sync_state WHERE user_id = $1`, userID)
++	} else {
++		_, err = s.pool.Exec(ctx, `
++			INSERT INTO sync_state (user_id, root_folder_id, page_token, folders, full_synced_at)
++			VALUES ($1, $2, $3, $4, NOW())
++			ON CONFLICT (user_id) DO UPDATE SET root_folder_id = $2, page_token = $3,
++				folders = $4, full_synced_at = NOW()`, userID, root, token, folders)
++	}
++	if err != nil {
++		slog.Warn("save sync state", "err", err, "user_id", userID)
++	}
++}
++
++// syncIncremental applies the changes feed. ok is false when a full sync is
++// needed: no usable state, any folder change, or any error.
++func (s *Service) syncIncremental(ctx context.Context, userID, root string) (*SyncResult, bool) {
++	var token string
++	var folders map[string]string
++	var fullAt time.Time
++	err := s.pool.QueryRow(ctx, `SELECT page_token, folders, full_synced_at FROM sync_state
++		WHERE user_id = $1 AND root_folder_id = $2`, userID, root).Scan(&token, &folders, &fullAt)
++	if err != nil || time.Since(fullAt) > fullSyncEvery {
++		return nil, false
++	}
++	changes, next, err := s.drive.Changes(ctx, userID, token)
++	if err != nil {
++		return nil, false
++	}
++	for _, c := range changes {
++		if _, known := folders[c.FileID]; known || (c.File != nil && c.File.MimeType == drive.FolderMimeType) {
++			return nil, false
++		}
++	}
++
++	tx, err := s.pool.Begin(ctx)
++	if err != nil {
++		return nil, false
++	}
++	defer func() { _ = tx.Rollback(ctx) }()
++	res := &SyncResult{SyncedAt: time.Now().UTC()}
++
++	for _, c := range changes {
++		var parent string
++		if c.File != nil && !c.Removed && !c.Trashed && c.File.MimeType == drive.PDFMimeType {
++			for _, p := range c.File.Parents {
++				if _, ok := folders[p]; ok {
++					parent = p
++				}
++			}
++		}
++		if parent != "" {
++			item := drive.DiscoveredPDF{File: *c.File, FolderID: parent, FolderPath: folders[parent]}
++			if upsertBook(ctx, tx, userID, item, res) != nil {
++				return nil, false
++			}
++			continue
++		}
++		// Removed, trashed, moved out of the library, or no longer a PDF.
++		tag, err := tx.Exec(ctx, `UPDATE books SET is_deleted = TRUE, deleted_at = NOW(), updated_at = NOW()
++			WHERE user_id = $1 AND drive_file_id = $2 AND is_deleted = FALSE`, userID, c.FileID)
++		if err != nil {
++			return nil, false
++		}
++		res.Removed += int(tag.RowsAffected())
++	}
++	if _, err := tx.Exec(ctx, `UPDATE sync_state SET page_token = $2 WHERE user_id = $1`, userID, next); err != nil {
++		return nil, false
++	}
++	if err := tx.QueryRow(ctx, `SELECT COUNT(*) FROM books WHERE user_id = $1 AND is_deleted = FALSE`, userID).Scan(&res.TotalFound); err != nil {
++		return nil, false
++	}
++	if tx.Commit(ctx) != nil {
++		return nil, false
++	}
++	return res, true
++}
+diff --git a/backend/internal/books/incremental_test.go b/backend/internal/books/incremental_test.go
+new file mode 100644
+index 0000000..1782611
+--- /dev/null
++++ b/backend/internal/books/incremental_test.go
+@@ -0,0 +1,80 @@
++package books
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/config"
++	"github.com/booksgravity/bookreader/backend/internal/crypto"
++	"github.com/booksgravity/bookreader/backend/internal/database"
++	"github.com/booksgravity/bookreader/backend/internal/drive"
++)
++
++func TestIncrementalSyncAndCoverReset(t *testing.T) {
++	pool := database.TestPool(t)
++	ctx := context.Background()
++	change := map[string]any{}
++	walks := 0
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var out any
++		switch {
++		case strings.HasSuffix(r.URL.Path, "/startPageToken"):
++			out = map[string]any{"startPageToken": "1"}
++		case strings.HasSuffix(r.URL.Path, "/changes"):
++			out = map[string]any{"newStartPageToken": "2", "changes": []any{change}}
++		default:
++			walks++
++			out = map[string]any{"files": []any{map[string]any{"id": "p1", "name": "a.pdf", "mimeType": drive.PDFMimeType, "md5Checksum": "one"}}}
++		}
++		_ = json.NewEncoder(w).Encode(out)
++	}))
++	defer srv.Close()
++
++	cipher, _ := crypto.NewTokenCipher(bytes.Repeat([]byte{1}, 32))
++	authSvc := auth.NewService(pool, &config.Config{}, cipher)
++	token, _ := cipher.Encrypt("tok")
++	unique, _ := crypto.RandomToken(12)
++	var userID string
++	if err := pool.QueryRow(ctx, `INSERT INTO users (email) VALUES ($1) RETURNING id`, unique).Scan(&userID); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := pool.Exec(ctx, `INSERT INTO google_accounts
++		(user_id, google_user_id, email, encrypted_access_token, token_expiry, root_folder_id)
++		VALUES ($1, $2, 'e', $3, NOW() + INTERVAL '1 hour', 'lib')`, userID, unique, token); err != nil {
++		t.Fatal(err)
++	}
++	svc := NewService(pool, authSvc, drive.NewClient(authSvc).WithBaseURL(srv.URL))
++	sync := func() *SyncResult {
++		res, err := svc.Sync(ctx, userID)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return res
++	}
++
++	sync()
++	if _, err := pool.Exec(ctx, `UPDATE books SET cover_data = 'x', cover_etag = 'e' WHERE user_id = $1`, userID); err != nil {
++		t.Fatal(err)
++	}
++
++	change = map[string]any{"fileId": "p1", "file": map[string]any{"id": "p1", "name": "a.pdf",
++		"mimeType": drive.PDFMimeType, "md5Checksum": "two", "parents": []string{"lib"}}}
++	if res := sync(); res.Updated != 1 || walks != 1 {
++		t.Fatalf("expected incremental update: %+v walks=%d", res, walks)
++	}
++	var etag string
++	if err := pool.QueryRow(ctx, `SELECT cover_etag FROM books WHERE user_id = $1`, userID).Scan(&etag); err != nil || etag != "" {
++		t.Fatalf("stale cover kept: %q %v", etag, err)
++	}
++
++	change = map[string]any{"fileId": "p1", "removed": true}
++	if res := sync(); res.Removed != 1 || res.TotalFound != 0 {
++		t.Fatalf("removal: %+v", res)
++	}
++}
+diff --git a/backend/internal/books/service.go b/backend/internal/books/service.go
+index 97221f3..5b50690 100644
+--- a/backend/internal/books/service.go
++++ b/backend/internal/books/service.go
+@@ -462,7 +462,14 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error)
+ 		return nil, ErrFolderNotSelected
+ 	}
+ 
+-	pdfs, truncated, err := s.drive.WalkPDFs(ctx, userID, ga.RootFolderID)
++	if res, ok := s.syncIncremental(ctx, userID, ga.RootFolderID); ok {
++		_ = s.auth.MarkSynced(ctx, userID)
++		return res, nil
++	}
++	// Taken before the walk so changes made during it are seen next time.
++	token, tokenErr := s.drive.StartPageToken(ctx, userID)
++
++	pdfs, folders, truncated, err := s.drive.Walk(ctx, userID, ga.RootFolderID)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -482,57 +489,8 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error)
+ 
+ 	for _, item := range pdfs {
+ 		seen = append(seen, item.File.ID)
+-		cleanTitle := TitleFromFilename(item.File.Name)
+-
+-		var existingID, oldTitle, oldFilename string
+-		var isDeleted, metadataEdited bool
+-		err := tx.QueryRow(ctx, `
+-			SELECT id, is_deleted, metadata_edited, title, original_filename
+-			FROM books
+-			WHERE user_id = $1 AND drive_file_id = $2
+-		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited, &oldTitle, &oldFilename)
+-
+-		if errors.Is(err, pgx.ErrNoRows) {
+-			_, err = tx.Exec(ctx, `
+-				INSERT INTO books (
+-					user_id, drive_file_id, drive_folder_id, folder_path, original_filename,
+-					title, file_size, mime_type, md5_checksum, drive_thumbnail_link, drive_modified_at
+-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+-			`, userID, item.File.ID, item.FolderID, item.FolderPath, item.File.Name,
+-				cleanTitle, item.File.Size, item.File.MimeType, item.File.MD5Checksum,
+-				item.File.ThumbnailLink, item.File.ModifiedTime)
+-			if err != nil {
+-				return nil, fmt.Errorf("insert book %s: %w", item.File.Name, err)
+-			}
+-			result.Added++
+-			continue
+-		}
+-		if err != nil {
+-			return nil, fmt.Errorf("lookup book %s: %w", item.File.ID, err)
+-		}
+-
+-		// Follow a Drive rename only while the title still comes from the old filename.
+-		// Manual edits and titles extracted from the PDF are kept.
+-		title := oldTitle
+-		if !metadataEdited && oldTitle == TitleFromFilename(oldFilename) {
+-			title = cleanTitle
+-		}
+-		_, err = tx.Exec(ctx, `
+-			UPDATE books
+-			SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
+-			    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
+-			    drive_modified_at = $8, is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
+-			WHERE id = $9
+-		`, item.FolderID, item.FolderPath, item.File.Name, title,
+-			item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
+-			item.File.ModifiedTime, existingID)
+-		if err != nil {
+-			return nil, fmt.Errorf("update book %s: %w", existingID, err)
+-		}
+-		if isDeleted {
+-			result.Added++
+-		} else {
+-			result.Updated++
++		if err := upsertBook(ctx, tx, userID, item, result); err != nil {
++			return nil, err
+ 		}
+ 	}
+ 
+@@ -566,10 +524,77 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error)
+ 		return nil, err
+ 	}
+ 
++	if tokenErr != nil || truncated {
++		token = ""
++	}
++	s.saveSyncState(ctx, userID, ga.RootFolderID, token, folders)
++
+ 	_ = s.auth.MarkSynced(ctx, userID)
+ 	return result, nil
+ }
+ 
++// upsertBook inserts or refreshes one Drive PDF.
++func upsertBook(ctx context.Context, tx pgx.Tx, userID string, item drive.DiscoveredPDF, result *SyncResult) error {
++	cleanTitle := TitleFromFilename(item.File.Name)
++
++	var existingID, oldTitle, oldFilename string
++	var isDeleted, metadataEdited bool
++	err := tx.QueryRow(ctx, `
++			SELECT id, is_deleted, metadata_edited, title, original_filename
++			FROM books
++			WHERE user_id = $1 AND drive_file_id = $2
++		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited, &oldTitle, &oldFilename)
++
++	if errors.Is(err, pgx.ErrNoRows) {
++		_, err = tx.Exec(ctx, `
++				INSERT INTO books (
++					user_id, drive_file_id, drive_folder_id, folder_path, original_filename,
++					title, file_size, mime_type, md5_checksum, drive_thumbnail_link, drive_modified_at
++				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
++			`, userID, item.File.ID, item.FolderID, item.FolderPath, item.File.Name,
++			cleanTitle, item.File.Size, item.File.MimeType, item.File.MD5Checksum,
++			item.File.ThumbnailLink, item.File.ModifiedTime)
++		if err != nil {
++			return fmt.Errorf("insert book %s: %w", item.File.Name, err)
++		}
++		result.Added++
++		return nil
++	}
++	if err != nil {
++		return fmt.Errorf("lookup book %s: %w", item.File.ID, err)
++	}
++
++	// Follow a Drive rename only while the title still comes from the old filename.
++	// Manual edits and titles extracted from the PDF are kept.
++	title := oldTitle
++	if !metadataEdited && oldTitle == TitleFromFilename(oldFilename) {
++		title = cleanTitle
++	}
++	_, err = tx.Exec(ctx, `
++			UPDATE books
++			SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
++			    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
++			    drive_modified_at = $8,
++			    cover_data = CASE WHEN md5_checksum <> $6 THEN NULL ELSE cover_data END,
++			    cover_mime_type = CASE WHEN md5_checksum <> $6 THEN '' ELSE cover_mime_type END,
++			    cover_etag = CASE WHEN md5_checksum <> $6 THEN '' ELSE cover_etag END,
++			    page_count = CASE WHEN md5_checksum <> $6 AND NOT metadata_edited THEN 0 ELSE page_count END,
++			    is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
++			WHERE id = $9
++		`, item.FolderID, item.FolderPath, item.File.Name, title,
++		item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
++		item.File.ModifiedTime, existingID)
++	if err != nil {
++		return fmt.Errorf("update book %s: %w", existingID, err)
++	}
++	if isDeleted {
++		result.Added++
++	} else {
++		result.Updated++
++	}
++	return nil
++}
++
+ // usablePDFTitle rejects placeholder titles that authoring tools often embed.
+ func usablePDFTitle(t string) bool {
+ 	l := strings.ToLower(strings.TrimSpace(t))
+diff --git a/backend/internal/books/sync_job.go b/backend/internal/books/sync_job.go
+new file mode 100644
+index 0000000..2b72799
+--- /dev/null
++++ b/backend/internal/books/sync_job.go
+@@ -0,0 +1,105 @@
++package books
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/httpx"
++)
++
++const syncTimeout = 15 * time.Minute
++
++// syncJob is the state of a user's latest sync.
++type syncJob struct {
++	Running bool        `json:"running"`
++	Result  *SyncResult `json:"result,omitempty"`
++	Error   string      `json:"error,omitempty"`
++	Message string      `json:"message,omitempty"`
++	Status  int         `json:"status,omitempty"`
++}
++
++// syncJobs runs at most one sync per user. State is in memory, so it assumes a
++// single server instance; a restart drops running jobs and their transaction.
++type syncJobs struct {
++	mu   sync.Mutex
++	jobs map[string]syncJob
++	run  func(context.Context, string) (*SyncResult, error)
++}
++
++func newSyncJobs(run func(context.Context, string) (*SyncResult, error)) *syncJobs {
++	return &syncJobs{jobs: map[string]syncJob{}, run: run}
++}
++
++func (s *syncJobs) get(userID string) syncJob {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.jobs[userID]
++}
++
++// start launches a sync unless one is already running. done receives its error.
++func (s *syncJobs) start(ctx context.Context, userID string, done func(error)) syncJob {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if job := s.jobs[userID]; job.Running {
++		return job
++	}
++	job := syncJob{Running: true}
++	s.jobs[userID] = job
++
++	go func() {
++		// The job must outlive the request that started it.
++		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), syncTimeout)
++		defer cancel()
++
++		var res *SyncResult
++		err := errors.New("sync panicked")
++		defer func() {
++			_ = recover() // a panic here would otherwise stop the server
++			s.mu.Lock()
++			s.jobs[userID] = finishedJob(res, err)
++			s.mu.Unlock()
++			done(err)
++		}()
++		res, err = s.run(ctx, userID)
++	}()
++	return job
++}
++
++func finishedJob(res *SyncResult, err error) syncJob {
++	fail := func(status int, code, message string) syncJob {
++		return syncJob{Status: status, Error: code, Message: message}
++	}
++	switch {
++	case err == nil:
++		return syncJob{Result: res}
++	case errors.Is(err, auth.ErrNoGoogleAccount):
++		return fail(http.StatusBadRequest, "drive_not_connected", "Connect your Google account first")
++	case errors.Is(err, ErrFolderNotSelected):
++		return fail(http.StatusBadRequest, "folder_not_selected", "Select a Google Drive library folder first")
++	case errors.Is(err, auth.ErrReauthRequired):
++		return fail(http.StatusUnauthorized, "drive_reauth_required", "Google session expired. Please reconnect your account.")
++	default:
++		return fail(http.StatusBadGateway, "sync_failed", "Failed to synchronize books from Google Drive")
++	}
++}
++
++// Sync handles POST /api/books/sync by starting a background sync.
++func (h *Handlers) Sync(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	job := h.jobs.start(r.Context(), sess.UserID, func(err error) {
++		if err != nil {
++			h.logger.Error("sync books", "err", err, "user_id", sess.UserID)
++		}
++	})
++	httpx.WriteJSON(w, http.StatusAccepted, job)
++}
++
++// SyncStatus handles GET /api/books/sync.
++func (h *Handlers) SyncStatus(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	httpx.WriteJSON(w, http.StatusOK, h.jobs.get(sess.UserID))
++}
+diff --git a/backend/internal/books/sync_job_test.go b/backend/internal/books/sync_job_test.go
+new file mode 100644
+index 0000000..83e8c20
+--- /dev/null
++++ b/backend/internal/books/sync_job_test.go
+@@ -0,0 +1,29 @@
++package books
++
++import (
++	"context"
++	"sync/atomic"
++	"testing"
++)
++
++func TestSyncJobRunsOncePerUser(t *testing.T) {
++	var calls atomic.Int32
++	release, done := make(chan struct{}), make(chan struct{})
++	jobs := newSyncJobs(func(ctx context.Context, _ string) (*SyncResult, error) {
++		calls.Add(1)
++		<-release
++		return &SyncResult{Added: 1}, ctx.Err()
++	})
++	ctx, cancel := context.WithCancel(context.Background())
++	finish := func(error) { close(done) }
++	jobs.start(ctx, "u", finish)
++	jobs.start(ctx, "u", finish)
++	cancel() // the request ending must not cancel the job
++	close(release)
++	<-done
++
++	got := jobs.get("u")
++	if calls.Load() != 1 || got.Running || got.Result == nil || got.Error != "" {
++		t.Fatalf("calls=%d job=%+v", calls.Load(), got)
++	}
++}
+diff --git a/backend/internal/drive/changes.go b/backend/internal/drive/changes.go
+new file mode 100644
+index 0000000..c5222e1
+--- /dev/null
++++ b/backend/internal/drive/changes.go
+@@ -0,0 +1,82 @@
++package drive
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/url"
++)
++
++// Change is one entry from the Drive changes feed. File is nil when removed.
++type Change struct {
++	FileID  string
++	Removed bool
++	Trashed bool
++	File    *File
++}
++
++func (c *Client) getJSON(ctx context.Context, userID, endpoint string, out any) error {
++	resp, err := c.doWithRetry(ctx, userID, http.MethodGet, endpoint, nil, false)
++	if err != nil {
++		return err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return readAPIError(resp)
++	}
++	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
++}
++
++// StartPageToken marks the current position in the changes feed.
++func (c *Client) StartPageToken(ctx context.Context, userID string) (string, error) {
++	var out struct {
++		Token string `json:"startPageToken"`
++	}
++	err := c.getJSON(ctx, userID, c.baseURL+"/changes/startPageToken?supportsAllDrives=true", &out)
++	return out.Token, err
++}
++
++// Changes returns everything changed since token and the token to use next.
++func (c *Client) Changes(ctx context.Context, userID, token string) ([]Change, string, error) {
++	var all []Change
++	for page := 0; page < 50; page++ {
++		params := url.Values{
++			"pageToken": {token}, "pageSize": {"200"},
++			"includeItemsFromAllDrives": {"true"}, "supportsAllDrives": {"true"},
++			"fields": {"nextPageToken,newStartPageToken,changes(fileId,removed,file(id,name,mimeType,size,md5Checksum,thumbnailLink,parents,modifiedTime,trashed))"},
++		}
++		var out struct {
++			Next    string `json:"nextPageToken"`
++			Start   string `json:"newStartPageToken"`
++			Changes []struct {
++				FileID  string `json:"fileId"`
++				Removed bool   `json:"removed"`
++				File    *struct {
++					rawDriveFile
++					Trashed bool `json:"trashed"`
++				} `json:"file"`
++			} `json:"changes"`
++		}
++		if err := c.getJSON(ctx, userID, c.baseURL+"/changes?"+params.Encode(), &out); err != nil {
++			return nil, "", err
++		}
++		for _, ch := range out.Changes {
++			change := Change{FileID: ch.FileID, Removed: ch.Removed}
++			if ch.File != nil {
++				f := ch.File.toFile()
++				change.File, change.Trashed = &f, ch.File.Trashed
++			}
++			all = append(all, change)
++		}
++		if out.Next == "" {
++			if out.Start == "" {
++				break
++			}
++			return all, out.Start, nil
++		}
++		token = out.Next
++	}
++	return nil, "", errors.New("changes feed incomplete")
++}
+diff --git a/backend/internal/drive/client.go b/backend/internal/drive/client.go
+index a4ec3ce..a374191 100644
+--- a/backend/internal/drive/client.go
++++ b/backend/internal/drive/client.go
+@@ -132,6 +132,12 @@ func (c *Client) GetFile(ctx context.Context, userID, fileID string) (*File, err
+ // Depth and folder count are bounded to prevent runaway traversals on huge Drives.
+ // truncated is true when a limit stopped the scan, so the result is incomplete.
+ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdfs []DiscoveredPDF, truncated bool, err error) {
++	pdfs, _, truncated, err = c.Walk(ctx, userID, rootFolderID)
++	return pdfs, truncated, err
++}
++
++// Walk is WalkPDFs that also returns every scanned folder ID and its path.
++func (c *Client) Walk(ctx context.Context, userID, rootFolderID string) (pdfs []DiscoveredPDF, folders map[string]string, truncated bool, err error) {
+ 	const (
+ 		maxDepth   = 8
+ 		maxFolders = 1000
+@@ -142,6 +148,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
+ 		depth    int
+ 	}
+ 
++	folders = map[string]string{}
+ 	queue := []queueItem{{folderID: rootFolderID, path: "/", depth: 0}}
+ 	visited := map[string]struct{}{rootFolderID: {}}
+ 	processed := 0
+@@ -153,10 +160,11 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
+ 		}
+ 		processed++
+ 		if err := ctx.Err(); err != nil {
+-			return nil, false, err
++			return nil, nil, false, err
+ 		}
+ 		cur := queue[0]
+ 		queue = queue[1:]
++		folders[cur.folderID] = cur.path
+ 
+ 		escaped := escapeQueryValue(cur.folderID)
+ 		q := fmt.Sprintf("'%s' in parents and (mimeType = '%s' or mimeType = '%s') and trashed = false",
+@@ -171,7 +179,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
+ 				pageToken,
+ 			)
+ 			if err != nil {
+-				return nil, false, err
++				return nil, nil, false, err
+ 			}
+ 
+ 			for _, item := range items {
+@@ -211,7 +219,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdf
+ 			pageToken = nextToken
+ 		}
+ 	}
+-	return pdfs, truncated, nil
++	return pdfs, folders, truncated, nil
+ }
+ 
+ // OpenMedia streams a PDF file from Google Drive, forwarding Range and conditional headers.
+diff --git a/backend/internal/errreport/errreport.go b/backend/internal/errreport/errreport.go
+new file mode 100644
+index 0000000..78eb6ee
+--- /dev/null
++++ b/backend/internal/errreport/errreport.go
+@@ -0,0 +1,69 @@
++// Package errreport forwards error log records to a chat or incident webhook.
++package errreport
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"log/slog"
++	"net/http"
++	"strings"
++	"time"
++)
++
++type handler struct {
++	slog.Handler
++	url  string
++	slot chan struct{}
++}
++
++// Wrap returns next unchanged when url is empty.
++func Wrap(next slog.Handler, url string) slog.Handler {
++	if url == "" {
++		return next
++	}
++	return handler{Handler: next, url: url, slot: make(chan struct{}, 4)}
++}
++
++func (h handler) Handle(ctx context.Context, r slog.Record) error {
++	if r.Level >= slog.LevelError {
++		parts := []string{r.Message}
++		r.Attrs(func(a slog.Attr) bool {
++			switch a.Key {
++			case "err", "request_id", "method", "path", "status":
++				parts = append(parts, a.Key+"="+a.Value.String())
++			}
++			return true
++		})
++		text := strings.ToValidUTF8(strings.Join(parts, " "), "")
++		if len(text) > 1500 {
++			text = strings.ToValidUTF8(text[:1500], "")
++		}
++		select {
++		case h.slot <- struct{}{}:
++			go h.send(text)
++		default: // drop rather than pile up during an outage
++		}
++	}
++	return h.Handler.Handle(ctx, r)
++}
++
++func (h handler) send(text string) {
++	defer func() { <-h.slot }()
++	// "text" suits Slack, "content" suits Discord.
++	body, _ := json.Marshal(map[string]string{"text": text, "content": text})
++	client := http.Client{Timeout: 5 * time.Second}
++	if resp, err := client.Post(h.url, "application/json", bytes.NewReader(body)); err == nil {
++		resp.Body.Close()
++	}
++}
++
++func (h handler) WithAttrs(a []slog.Attr) slog.Handler {
++	h.Handler = h.Handler.WithAttrs(a)
++	return h
++}
++
++func (h handler) WithGroup(n string) slog.Handler {
++	h.Handler = h.Handler.WithGroup(n)
++	return h
++}
+diff --git a/backend/internal/middleware/middleware.go b/backend/internal/middleware/middleware.go
+index d8b26fc..367e317 100644
+--- a/backend/internal/middleware/middleware.go
++++ b/backend/internal/middleware/middleware.go
+@@ -9,6 +9,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/booksgravity/bookreader/backend/internal/httpx"
++	chimw "github.com/go-chi/chi/v5/middleware"
+ )
+ 
+ // SecurityHeaders applies baseline HTTP security headers to every response.
+@@ -122,6 +123,8 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+ 	return func(next http.Handler) http.Handler {
+ 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 			start := time.Now()
++			// Lets a user-reported failure be matched to its log line.
++			w.Header().Set("X-Request-ID", chimw.GetReqID(r.Context()))
+ 			sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+ 			next.ServeHTTP(sw, r)
+ 
+@@ -130,7 +133,12 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+ 				return
+ 			}
+ 
+-			logger.Info("http_request",
++			level := slog.LevelInfo
++			if sw.status >= 500 {
++				level = slog.LevelError
++			}
++			logger.Log(r.Context(), level, "http_request",
++				"request_id", chimw.GetReqID(r.Context()),
+ 				"method", r.Method,
+ 				"path", r.URL.Path,
+ 				"remote_addr", r.RemoteAddr,
+diff --git a/backend/internal/reader/stats.go b/backend/internal/reader/stats.go
+new file mode 100644
+index 0000000..869eef3
+--- /dev/null
++++ b/backend/internal/reader/stats.go
+@@ -0,0 +1,94 @@
++package reader
++
++import (
++	"net/http"
++	"time"
++	_ "time/tzdata" // zone names must resolve on minimal images
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/httpx"
++)
++
++type finishedBook struct {
++	BookID     string    `json:"bookId"`
++	Title      string    `json:"title"`
++	FinishedAt time.Time `json:"finishedAt"`
++}
++
++// streaks takes distinct reading days, newest first, as midnight UTC.
++// The current streak stays alive until a whole day is missed.
++func streaks(days []time.Time, today time.Time) (current, longest int) {
++	run, inFirst := 0, true
++	for i, d := range days {
++		if i > 0 && days[i-1].Sub(d) == 24*time.Hour {
++			run++
++		} else {
++			if i > 0 {
++				inFirst = false
++			}
++			run = 1
++		}
++		longest = max(longest, run)
++		if inFirst && today.Sub(days[0]) <= 24*time.Hour {
++			current = run
++		}
++	}
++	return current, longest
++}
++
++// Stats handles GET /api/reading/stats?tz=Area/City.
++func (h *Handlers) Stats(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	tz := r.URL.Query().Get("tz")
++	loc, err := time.LoadLocation(tz)
++	if err != nil || tz == "" || tz == "Local" {
++		tz, loc = "UTC", time.UTC
++	}
++	fail := func(err error) {
++		h.logger.Error("reading stats", "err", err)
++		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to load stats")
++	}
++
++	rows, err := h.pool.Query(r.Context(), `
++		SELECT DISTINCT (opened_at AT TIME ZONE $2)::date AS day
++		FROM reading_history WHERE user_id = $1 ORDER BY day DESC`, sess.UserID, tz)
++	if err != nil {
++		fail(err)
++		return
++	}
++	defer rows.Close()
++	var days []time.Time
++	for rows.Next() {
++		var d time.Time
++		if err := rows.Scan(&d); err != nil {
++			fail(err)
++			return
++		}
++		days = append(days, d)
++	}
++
++	done, err := h.pool.Query(r.Context(), `
++		SELECT b.id, b.title, p.updated_at FROM reading_progress p JOIN books b ON b.id = p.book_id
++		WHERE p.user_id = $1 AND p.percentage >= 100 AND b.is_deleted = FALSE
++		ORDER BY p.updated_at DESC LIMIT 20`, sess.UserID)
++	if err != nil {
++		fail(err)
++		return
++	}
++	defer done.Close()
++	finished := []finishedBook{}
++	for done.Next() {
++		var f finishedBook
++		if err := done.Scan(&f.BookID, &f.Title, &f.FinishedAt); err != nil {
++			fail(err)
++			return
++		}
++		finished = append(finished, f)
++	}
++
++	y, m, d := time.Now().In(loc).Date()
++	current, longest := streaks(days, time.Date(y, m, d, 0, 0, 0, 0, time.UTC))
++	httpx.WriteJSON(w, http.StatusOK, map[string]any{
++		"currentStreak": current, "longestStreak": longest, "daysRead": len(days), "finished": finished,
++	})
++}
+diff --git a/backend/internal/reader/stats_test.go b/backend/internal/reader/stats_test.go
+new file mode 100644
+index 0000000..8f5137a
+--- /dev/null
++++ b/backend/internal/reader/stats_test.go
+@@ -0,0 +1,24 @@
++package reader
++
++import (
++	"testing"
++	"time"
++)
++
++func TestStreaks(t *testing.T) {
++	day := func(d int) time.Time { return time.Date(2026, 3, d, 0, 0, 0, 0, time.UTC) }
++	for _, c := range []struct {
++		days             []time.Time
++		today            int
++		current, longest int
++	}{
++		{nil, 10, 0, 0},
++		{[]time.Time{day(9), day(8), day(5), day(4), day(3)}, 10, 2, 3},
++		{[]time.Time{day(5), day(4)}, 10, 0, 2},
++	} {
++		cur, long := streaks(c.days, day(c.today))
++		if cur != c.current || long != c.longest {
++			t.Errorf("%v: got %d,%d", c.days, cur, long)
++		}
++	}
++}
+diff --git a/backend/migrations/004_highlights_sync_state.sql b/backend/migrations/004_highlights_sync_state.sql
+new file mode 100644
+index 0000000..360c131
+--- /dev/null
++++ b/backend/migrations/004_highlights_sync_state.sql
+@@ -0,0 +1,19 @@
++CREATE TABLE IF NOT EXISTS highlights (
++    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
++    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    book_id UUID NOT NULL REFERENCES books(id) ON DELETE CASCADE,
++    page_number INTEGER NOT NULL CHECK (page_number >= 1),
++    rects JSONB NOT NULL,
++    selected_text TEXT NOT NULL,
++    note TEXT NOT NULL DEFAULT '',
++    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
++);
++CREATE INDEX IF NOT EXISTS idx_highlights_user_book ON highlights(user_id, book_id, page_number);
++
++CREATE TABLE IF NOT EXISTS sync_state (
++    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
++    root_folder_id TEXT NOT NULL,
++    page_token TEXT NOT NULL,
++    folders JSONB NOT NULL,
++    full_synced_at TIMESTAMPTZ NOT NULL
++);
+diff --git a/frontend/e2e/app.spec.ts b/frontend/e2e/app.spec.ts
+new file mode 100644
+index 0000000..2bcdd51
+--- /dev/null
++++ b/frontend/e2e/app.spec.ts
+@@ -0,0 +1,101 @@
++import { expect, test, type Page } from '@playwright/test';
++
++// The API is mocked, so these cover the frontend only and need no Google account.
++function tinyPdf(text: string) {
++  const stream = `BT /F1 24 Tf 40 700 Td (${text}) Tj ET`;
++  const objects = [
++    '<< /Type /Catalog /Pages 2 0 R >>',
++    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
++    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
++    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
++    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
++  ];
++  let out = '%PDF-1.4\n';
++  const offsets = objects.map((body, i) => {
++    const at = out.length;
++    out += `${i + 1} 0 obj\n${body}\nendobj\n`;
++    return at;
++  });
++  const xref = out.length;
++  out += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
++  return Buffer.from(`${out}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
++}
++
++const user = { id: 'u1', email: 'a@b.c', displayName: 'Ann', avatarUrl: '', driveConnected: true, csrfToken: 't' };
++const book = {
++  id: 'b1', title: 'Test Book', author: '', folderPath: '/', hasCover: true, currentPage: 1,
++  percentage: 0, pageCount: 1, subject: '', description: '', originalFilename: 't.pdf', fileSize: 1,
++};
++
++async function mockApi(page: Page) {
++  let signedIn = true;
++  const highlights: unknown[] = [];
++  await page.route('**/api/**', async (route) => {
++    const path = new URL(route.request().url()).pathname;
++    const method = route.request().method();
++    const json = (body: unknown, status = 200) => route.fulfill({ status, json: body });
++    if (path === '/api/auth/me') return signedIn ? json(user) : json({ error: 'unauthorized' }, 401);
++    if (path === '/api/auth/logout') {
++      signedIn = false;
++      return json({ ok: true });
++    }
++    if (path.endsWith('/content')) return route.fulfill({ contentType: 'application/pdf', body: tinyPdf('Hello Folio') });
++    if (path.endsWith('/highlights')) {
++      if (method === 'POST') highlights.push({ id: 'h1', note: '', ...route.request().postDataJSON() });
++      return json({ highlights });
++    }
++    if (path.endsWith('/progress')) return json({ currentPage: 1, percentage: 0 });
++    if (path === '/api/books/b1') return json(book);
++    return json({ books: [], total: 0, folders: [], collections: [], bookmarks: [], notes: [] });
++  });
++}
++
++test('signed out visitors see login and can read the privacy page', async ({ page }) => {
++  await page.route('**/api/**', (route) => route.fulfill({ status: 401, json: {} }));
++  await page.goto('/');
++  await expect(page).toHaveURL(/\/login/);
++  await page.getByRole('link', { name: 'Privacy' }).click();
++  await expect(page.getByRole('heading', { name: 'Privacy' })).toBeVisible();
++});
++
++test('sign out returns to login', async ({ page }) => {
++  await mockApi(page);
++  await page.goto('/settings');
++  await page.getByRole('button', { name: 'Sign Out' }).click();
++  await expect(page).toHaveURL(/\/login/);
++});
++
++test('reader searches, highlights and saves for offline', async ({ page }) => {
++  await mockApi(page);
++  await page.goto('/read/b1');
++  await expect(page.locator('.textLayer')).toContainText('Hello Folio');
++
++  await page.locator('.textLayer span').first().selectText();
++  await page.getByRole('button', { name: 'Highlight', exact: true }).click();
++  await expect(page.locator('[data-pdf-page] .pointer-events-none.absolute')).not.toHaveCount(0);
++
++  await page.keyboard.press('t');
++  await page.getByRole('tab', { name: /Find/ }).click();
++  await page.getByLabel('Search this book').fill('folio');
++  await page.getByRole('button', { name: 'Find', exact: true }).click();
++  await expect(page.getByText('Found on 1 page')).toBeVisible();
++
++  await page.getByRole('button', { name: 'Save for offline' }).click();
++  await expect(page.getByRole('button', { name: 'Remove offline copy' })).toBeVisible();
++});
++
++test('a saved book opens without a connection', async ({ page, context }) => {
++  await mockApi(page);
++  await page.goto('/read/b1');
++  await page.evaluate(() => navigator.serviceWorker.ready.then(() => undefined));
++  await expect(page.locator('.textLayer')).toContainText('Hello Folio');
++  await page.keyboard.press('t');
++  await page.getByRole('button', { name: 'Save for offline' }).click();
++  await expect(page.getByRole('button', { name: 'Remove offline copy' })).toBeVisible();
++
++  await page.unroute('**/api/**');
++  await page.route('**/api/**', (route) => route.abort('internetdisconnected'));
++  await context.setOffline(true);
++  await page.reload();
++  await expect(page.locator('.textLayer')).toContainText('Hello Folio');
++});
+diff --git a/frontend/package-lock.json b/frontend/package-lock.json
+index 11e99ad..c383df2 100644
+--- a/frontend/package-lock.json
++++ b/frontend/package-lock.json
+@@ -17,6 +17,7 @@
+         "react-router-dom": "^7.1.5"
+       },
+       "devDependencies": {
++        "@playwright/test": "1.56.1",
+         "@types/react": "^19.0.8",
+         "@types/react-dom": "^19.0.3",
+         "@vitejs/plugin-react": "^4.3.4",
+@@ -416,6 +417,22 @@
+         "node": ">= 8"
+       }
+     },
++    "node_modules/@playwright/test": {
++      "version": "1.56.1",
++      "resolved": "https://registry.npmjs.org/@playwright/test/-/test-1.56.1.tgz",
++      "integrity": "sha512-vSMYtL/zOcFpvJCW71Q/OEGQb7KYBPAdKh35WNSkaZA75JlAO8ED8UN6GUNTm3drWomcbcqRPFqQbLae8yBTdg==",
++      "dev": true,
++      "license": "Apache-2.0",
++      "dependencies": {
++        "playwright": "1.56.1"
++      },
++      "bin": {
++        "playwright": "cli.js"
++      },
++      "engines": {
++        "node": ">=18"
++      }
++    },
+     "node_modules/@rolldown/pluginutils": {
+       "version": "1.0.0-beta.27",
+       "dev": true,
+@@ -1002,6 +1019,21 @@
+         "url": "https://github.com/sponsors/rawify"
+       }
+     },
++    "node_modules/fsevents": {
++      "version": "2.3.2",
++      "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.2.tgz",
++      "integrity": "sha512-xiqMQR4xAeHTuB9uWm+fFRcIOgKBMiOBP+eXiyT7jsgVCq1bkVygt00oASowB7EdtpOHaaPgKt812P9ab+DDKA==",
++      "dev": true,
++      "hasInstallScript": true,
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": "^8.16.0 || ^10.6.0 || >=11.0.0"
++      }
++    },
+     "node_modules/function-bind": {
+       "version": "1.1.2",
+       "dev": true,
+@@ -1301,6 +1333,38 @@
+         "node": ">= 6"
+       }
+     },
++    "node_modules/playwright": {
++      "version": "1.56.1",
++      "resolved": "https://registry.npmjs.org/playwright/-/playwright-1.56.1.tgz",
++      "integrity": "sha512-aFi5B0WovBHTEvpM3DzXTUaeN6eN0qWnTkKx4NQaH4Wvcmc153PdaY2UBdSYKaGYw+UyWXSVyxDUg5DoPEttjw==",
++      "dev": true,
++      "license": "Apache-2.0",
++      "dependencies": {
++        "playwright-core": "1.56.1"
++      },
++      "bin": {
++        "playwright": "cli.js"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "optionalDependencies": {
++        "fsevents": "2.3.2"
++      }
++    },
++    "node_modules/playwright-core": {
++      "version": "1.56.1",
++      "resolved": "https://registry.npmjs.org/playwright-core/-/playwright-core-1.56.1.tgz",
++      "integrity": "sha512-hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==",
++      "dev": true,
++      "license": "Apache-2.0",
++      "bin": {
++        "playwright-core": "cli.js"
++      },
++      "engines": {
++        "node": ">=18"
++      }
++    },
+     "node_modules/postcss": {
+       "version": "8.5.35",
+       "dev": true,
+@@ -1967,6 +2031,21 @@
+         }
+       }
+     },
++    "node_modules/vite/node_modules/fsevents": {
++      "version": "2.3.3",
++      "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz",
++      "integrity": "sha512-5xoDfX+fL7faATnagmWPpbFtwh/R77WmMMqqHGS65C3vvB0YHrgF+B1YmZ3441tMj5n63k0212XNoJwzlhffQw==",
++      "dev": true,
++      "hasInstallScript": true,
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": "^8.16.0 || ^10.6.0 || >=11.0.0"
++      }
++    },
+     "node_modules/vite/node_modules/picomatch": {
+       "version": "4.0.7",
+       "dev": true,
+diff --git a/frontend/package.json b/frontend/package.json
+index 2a0d6c6..48a2321 100644
+--- a/frontend/package.json
++++ b/frontend/package.json
+@@ -7,7 +7,8 @@
+     "dev": "vite",
+     "build": "tsc --noEmit && vite build",
+     "preview": "vite preview",
+-    "test": "vitest run"
++    "test": "vitest run src",
++    "test:e2e": "playwright test"
+   },
+   "dependencies": {
+     "@tanstack/react-query": "^5.66.0",
+@@ -19,6 +20,7 @@
+     "react-router-dom": "^7.1.5"
+   },
+   "devDependencies": {
++    "@playwright/test": "1.56.1",
+     "@types/react": "^19.0.8",
+     "@types/react-dom": "^19.0.3",
+     "@vitejs/plugin-react": "^4.3.4",
+diff --git a/frontend/playwright.config.ts b/frontend/playwright.config.ts
+new file mode 100644
+index 0000000..aca9321
+--- /dev/null
++++ b/frontend/playwright.config.ts
+@@ -0,0 +1,17 @@
++import { defineConfig } from '@playwright/test';
++
++export default defineConfig({
++  testDir: 'e2e',
++  use: {
++    baseURL: 'http://localhost:4173',
++    // Lets a locally installed Chromium stand in for Playwright's download.
++    launchOptions: process.env.CHROMIUM_PATH
++      ? { executablePath: process.env.CHROMIUM_PATH, args: ['--no-sandbox', '--no-zygote'] }
++      : {},
++  },
++  webServer: {
++    command: 'npm run build && npx vite preview --port 4173 --strictPort',
++    url: 'http://localhost:4173',
++    reuseExistingServer: false,
++  },
++});
+diff --git a/frontend/public/sw.js b/frontend/public/sw.js
+index 1d8a228..dbdfc4e 100644
+--- a/frontend/public/sw.js
++++ b/frontend/public/sw.js
+@@ -1,7 +1,7 @@
+ /* Folio Service Worker — Static assets & offline shell ONLY.
+  * Explicitly NEVER caches /api/ responses or PDF book streams.
+  */
+-const CACHE_NAME = 'folio-static-v2';
++const CACHE_NAME = 'folio-static-v3';
+ const APP_SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icons/icon.svg', '/theme.js'];
+ 
+ self.addEventListener('install', (event) => {
+@@ -14,7 +14,7 @@ self.addEventListener('install', (event) => {
+ self.addEventListener('activate', (event) => {
+   event.waitUntil(
+     caches.keys().then((keys) =>
+-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
++      Promise.all(keys.filter((k) => k !== CACHE_NAME && !k.startsWith('folio-offline')).map((k) => caches.delete(k)))
+     )
+   );
+   self.clients.claim();
+@@ -39,7 +39,13 @@ self.addEventListener('fetch', (event) => {
+   // Navigation requests: network-first, falling back to cached app shell or offline.html.
+   if (request.mode === 'navigate') {
+     event.respondWith(
+-      fetch(request).catch(async () => {
++      fetch(request)
++        .then(async (response) => {
++          // Keep the offline shell in step with the latest deploy.
++          if (response.ok) (await caches.open(CACHE_NAME)).put('/', response.clone());
++          return response;
++        })
++        .catch(async () => {
+         const cache = await caches.open(CACHE_NAME);
+         return (await cache.match('/')) || (await cache.match('/offline.html'));
+       })
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 9ee93f1..98491eb 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -10,6 +10,9 @@ import { AuthCallbackPage } from './pages/AuthCallbackPage';
+ import { LibraryPage } from './pages/LibraryPage';
+ import { RecentPage } from './pages/RecentPage';
+ import { CollectionsPage } from './pages/CollectionsPage';
++import { StatsPage } from './pages/StatsPage';
++import { OfflinePage } from './pages/OfflinePage';
++import { PrivacyPage } from './pages/PrivacyPage';
+ import { SettingsPage } from './pages/SettingsPage';
+ 
+ // Code-split PDF.js reader so it never bloats the initial library bundle.
+@@ -116,6 +119,23 @@ export function App() {
+               )
+             }
+           />
++          <Route path="/privacy" element={<PrivacyPage />} />
++          {[
++            ['/stats', <StatsPage />] as const,
++            ['/offline', <OfflinePage />] as const,
++          ].map(([path, page]) => (
++            <Route
++              key={path}
++              path={path}
++              element={
++                user ? (
++                  <AppShell theme={theme} onCycleTheme={cycleTheme}>{page}</AppShell>
++                ) : (
++                  <Navigate to="/login" replace />
++                )
++              }
++            />
++          ))}
+           <Route path="*" element={<Navigate to="/" replace />} />
+         </Routes>
+       </BrowserRouter>
+diff --git a/frontend/src/lib/exportNotes.ts b/frontend/src/lib/exportNotes.ts
+new file mode 100644
+index 0000000..f9c31a9
+--- /dev/null
++++ b/frontend/src/lib/exportNotes.ts
+@@ -0,0 +1,32 @@
++import type { Bookmark, Highlight, Note } from '../types';
++
++export function annotationsMarkdown(title: string, bookmarks: Bookmark[], notes: Note[], highlights: Highlight[] = []): string {
++  const byPage = <T extends { pageNumber: number }>(items: T[]) =>
++    [...items].sort((a, b) => a.pageNumber - b.pageNumber);
++  const out = [`# ${title}`];
++  if (bookmarks.length) {
++    out.push('## Bookmarks');
++    out.push(byPage(bookmarks).map((b) => `- Page ${b.pageNumber}: ${b.label || 'Bookmark'}`).join('\n'));
++  }
++  if (notes.length) {
++    out.push('## Notes');
++    for (const n of byPage(notes)) out.push(`### Page ${n.pageNumber}`, n.content);
++  }
++  if (highlights.length) {
++    out.push('## Highlights');
++    for (const h of byPage(highlights)) {
++      out.push(`### Page ${h.pageNumber}`, `> ${h.selectedText.replace(/\n/g, '\n> ')}`);
++      if (h.note) out.push(h.note);
++    }
++  }
++  return out.join('\n\n') + '\n';
++}
++
++export function downloadAnnotations(title: string, bookmarks: Bookmark[], notes: Note[], highlights: Highlight[]) {
++  const blob = new Blob([annotationsMarkdown(title, bookmarks, notes, highlights)], { type: 'text/markdown' });
++  const link = document.createElement('a');
++  link.href = URL.createObjectURL(blob);
++  link.download = `${title.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'notes'}.md`;
++  link.click();
++  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
++}
+diff --git a/frontend/src/lib/geometry.ts b/frontend/src/lib/geometry.ts
+new file mode 100644
+index 0000000..680a70d
+--- /dev/null
++++ b/frontend/src/lib/geometry.ts
+@@ -0,0 +1,15 @@
++export interface Rect { x: number; y: number; w: number; h: number }
++
++/** Rotates a page-relative rect clockwise by a quarter-turn multiple. */
++export function rotateRect({ x, y, w, h }: Rect, degrees: number): Rect {
++  switch (((degrees % 360) + 360) % 360) {
++    case 90:
++      return { x: 1 - y - h, y: x, w: h, h: w };
++    case 180:
++      return { x: 1 - x - w, y: 1 - y - h, w, h };
++    case 270:
++      return { x: y, y: 1 - x - w, w: h, h: w };
++    default:
++      return { x, y, w, h };
++  }
++}
+diff --git a/frontend/src/lib/offline.ts b/frontend/src/lib/offline.ts
+new file mode 100644
+index 0000000..7a8606f
+--- /dev/null
++++ b/frontend/src/lib/offline.ts
+@@ -0,0 +1,92 @@
++/** Books saved on this device, and reading progress waiting to be sent. */
++const CACHE = 'folio-offline-books';
++const PROFILE = 'folio_offline_profile';
++const PENDING = 'folio_pending_progress';
++
++const key = (id: string, kind: 'pdf' | 'json') => `/offline-books/${id}.${kind}`;
++
++function read<T>(name: string): T | null {
++  try {
++    return JSON.parse(localStorage.getItem(name) ?? 'null') as T | null;
++  } catch {
++    return null;
++  }
++}
++function write(name: string, value: unknown) {
++  try {
++    localStorage.setItem(name, JSON.stringify(value));
++  } catch {
++    // storage full or blocked
++  }
++}
++
++/** fetch() rejects with TypeError when the network is unreachable. */
++export const isNetworkError = (err: unknown) => err instanceof TypeError;
++
++export async function savedBook<T>(id: string): Promise<T | null> {
++  if (!('caches' in window)) return null;
++  const res = await (await caches.open(CACHE)).match(key(id, 'json'));
++  return res ? ((await res.json()) as T) : null;
++}
++
++export async function savedPdf(id: string): Promise<ArrayBuffer | null> {
++  if (!('caches' in window)) return null;
++  const res = await (await caches.open(CACHE)).match(key(id, 'pdf'));
++  return res ? res.arrayBuffer() : null;
++}
++
++export async function listSaved<T>(): Promise<T[]> {
++  if (!('caches' in window)) return [];
++  const cache = await caches.open(CACHE);
++  const out: T[] = [];
++  for (const req of await cache.keys()) {
++    if (req.url.endsWith('.json')) out.push((await (await cache.match(req))!.json()) as T);
++  }
++  return out;
++}
++
++export async function saveBook(id: string, book: unknown, pdfUrl: string, headers: HeadersInit) {
++  const res = await fetch(pdfUrl, { headers, credentials: 'include' });
++  if (res.status !== 200) throw new Error('Download failed');
++  const cache = await caches.open(CACHE);
++  await cache.put(key(id, 'pdf'), res);
++  await cache.put(key(id, 'json'), new Response(JSON.stringify(book)));
++  // The app's own files must be available too, including ones loaded before
++  // the service worker took control.
++  const assets = performance
++    .getEntriesByType('resource')
++    .map((e) => e.name)
++    .filter((u) => u.startsWith(`${location.origin}/assets/`));
++  const shell = await caches.open('folio-static-v3');
++  await shell.addAll(['/', ...new Set(assets)]).catch(() => undefined);
++}
++
++export async function removeBook(id: string) {
++  const cache = await caches.open(CACHE);
++  await cache.delete(key(id, 'pdf'));
++  await cache.delete(key(id, 'json'));
++}
++
++/** Called on sign-out and account deletion. */
++export async function clearOfflineData() {
++  localStorage.removeItem(PROFILE);
++  localStorage.removeItem(PENDING);
++  if ('caches' in window) await caches.delete(CACHE);
++}
++
++export const cachedProfile = <T>() => read<T>(PROFILE);
++
++export async function rememberProfile(profile: { id: string }) {
++  const previous = read<{ id: string }>(PROFILE);
++  if (previous && previous.id !== profile.id) await clearOfflineData();
++  write(PROFILE, profile);
++}
++
++export interface Pending { currentPage: number; totalPages: number; at: string }
++export const pendingProgress = () => read<Record<string, Pending>>(PENDING) ?? {};
++export function setPending(bookId: string, value: Pending | null) {
++  const all = pendingProgress();
++  if (value) all[bookId] = value;
++  else delete all[bookId];
++  write(PENDING, all);
++}
+diff --git a/frontend/src/lib/reader-tools.test.ts b/frontend/src/lib/reader-tools.test.ts
+new file mode 100644
+index 0000000..11c8816
+--- /dev/null
++++ b/frontend/src/lib/reader-tools.test.ts
+@@ -0,0 +1,30 @@
++import { describe, expect, it } from 'vitest';
++import { findSnippet } from './search';
++import { annotationsMarkdown } from './exportNotes';
++import { rotateRect } from './geometry';
++import type { Note } from '../types';
++
++describe('reader tools', () => {
++  it('finds text across line breaks, ignoring case', () => {
++    expect(findSnippet('The Quick\n  brown fox', 'quick BROWN')).toBe('The Quick brown fox');
++    expect(findSnippet('abc', 'zzz')).toBeNull();
++  });
++  it('orders exported notes by page', () => {
++    const notes = [
++      { pageNumber: 9, content: 'later' },
++      { pageNumber: 2, content: 'first' },
++    ] as Note[];
++    const md = annotationsMarkdown('T', [], notes);
++    expect(md.indexOf('first')).toBeLessThan(md.indexOf('later'));
++  });
++});
++
++describe('highlight geometry', () => {
++  it('survives rotating there and back', () => {
++    const rect = { x: 0.1, y: 0.2, w: 0.3, h: 0.05 };
++    for (const deg of [0, 90, 180, 270]) {
++      const back = rotateRect(rotateRect(rect, deg), -deg);
++      for (const k of ['x', 'y', 'w', 'h'] as const) expect(back[k]).toBeCloseTo(rect[k]);
++    }
++  });
++});
+diff --git a/frontend/src/lib/search.ts b/frontend/src/lib/search.ts
+new file mode 100644
+index 0000000..8b370c9
+--- /dev/null
++++ b/frontend/src/lib/search.ts
+@@ -0,0 +1,10 @@
++/** Text around the first case-insensitive match, or null. */
++export function findSnippet(text: string, term: string, context = 40): string | null {
++  const clean = text.replace(/\s+/g, ' ');
++  const needle = term.replace(/\s+/g, ' ');
++  const at = clean.toLowerCase().indexOf(needle.toLowerCase());
++  if (at < 0) return null;
++  const start = Math.max(0, at - context);
++  const end = Math.min(clean.length, at + needle.length + context);
++  return `${start > 0 ? '…' : ''}${clean.slice(start, end).trim()}${end < clean.length ? '…' : ''}`;
++}
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index da79491..5828b92 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+ import { App } from './App';
++import { api } from './services/api';
+ import './styles/index.css';
+ 
+ const queryClient = new QueryClient({
+@@ -10,10 +11,14 @@ const queryClient = new QueryClient({
+       staleTime: 60 * 1000,
+       refetchOnWindowFocus: false,
+       retry: 1,
++      // Saved books must still load without a connection.
++      networkMode: 'always',
+     },
+   },
+ });
+ 
++window.addEventListener('online', () => void api.flushProgress());
++
+ if ('serviceWorker' in navigator && import.meta.env.PROD) {
+   window.addEventListener('load', () => {
+     navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+diff --git a/frontend/src/pages/LoginPage.tsx b/frontend/src/pages/LoginPage.tsx
+index 3a8f2a4..03e49e5 100644
+--- a/frontend/src/pages/LoginPage.tsx
++++ b/frontend/src/pages/LoginPage.tsx
+@@ -112,6 +112,7 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
+           Self-hosted, monochrome edition
+         </footer>
+       </div>
++      <a href="/privacy" className="text-xs underline text-fg-muted">Privacy</a>
+     </div>
+   );
+ }
+diff --git a/frontend/src/pages/OfflinePage.tsx b/frontend/src/pages/OfflinePage.tsx
+new file mode 100644
+index 0000000..856bcf3
+--- /dev/null
++++ b/frontend/src/pages/OfflinePage.tsx
+@@ -0,0 +1,28 @@
++import { useEffect, useState } from 'react';
++import { Link } from 'react-router-dom';
++import { listSaved } from '../lib/offline';
++import type { Book } from '../types';
++
++export function OfflinePage() {
++  const [books, setBooks] = useState<Book[] | null>(null);
++  useEffect(() => {
++    void listSaved<Book>().then(setBooks);
++  }, []);
++  return (
++    <div className="space-y-4 max-w-2xl">
++      <h1 className="text-2xl font-semibold tracking-tight">Saved on this device</h1>
++      {books?.length === 0 && (
++        <p className="text-sm text-fg-secondary">
++          Open a book, open its sidebar and choose Save for offline.
++        </p>
++      )}
++      <ul className="divide-y divide-border">
++        {books?.map((b) => (
++          <li key={b.id} className="py-3 text-sm">
++            <Link to={`/read/${b.id}`} className="hover:underline">{b.title}</Link>
++          </li>
++        ))}
++      </ul>
++    </div>
++  );
++}
+diff --git a/frontend/src/pages/PrivacyPage.tsx b/frontend/src/pages/PrivacyPage.tsx
+new file mode 100644
+index 0000000..53fedec
+--- /dev/null
++++ b/frontend/src/pages/PrivacyPage.tsx
+@@ -0,0 +1,25 @@
++import { Link } from 'react-router-dom';
++
++const sections = [
++  ['What Folio reads', 'Folio has read-only access to your Google Drive. It reads folder names, to let you pick a library folder, and the PDF files inside that folder.'],
++  ['What Folio stores', 'Your Google profile (name, email, picture), encrypted Google access tokens, book details and cover thumbnails, reading progress and history, bookmarks, notes, highlights and collections. PDF files are streamed from Drive and are not stored on the server.'],
++  ['On your device', 'Folio keeps your sign-in and preferences in your browser. Books you save for offline reading stay there until you remove them or sign out.'],
++  ['Sharing', 'Your data is not sold or used for advertising. Server error reports may be sent to a monitoring service chosen by the operator.'],
++  ['Google user data', 'Use of information received from Google APIs follows the Google API Services User Data Policy, including the Limited Use requirements.'],
++  ['Deleting your data', 'Settings has a Delete account button. It removes your records from Folio and revokes its Google access. Files in your Drive are not changed.'],
++];
++
++export function PrivacyPage() {
++  return (
++    <main className="max-w-2xl mx-auto px-4 py-8 space-y-5 text-fg">
++      <Link to="/" className="text-sm underline">Back to Folio</Link>
++      <h1 className="text-2xl font-semibold tracking-tight">Privacy</h1>
++      {sections.map(([title, text]) => (
++        <section key={title} className="space-y-1">
++          <h2 className="text-sm font-semibold">{title}</h2>
++          <p className="text-sm text-fg-secondary leading-relaxed">{text}</p>
++        </section>
++      ))}
++    </main>
++  );
++}
+diff --git a/frontend/src/pages/ReaderPage.tsx b/frontend/src/pages/ReaderPage.tsx
+index a2c4fca..c8f8d7f 100644
+--- a/frontend/src/pages/ReaderPage.tsx
++++ b/frontend/src/pages/ReaderPage.tsx
+@@ -10,6 +10,7 @@ import { ReaderTopBar } from '../reader/ReaderTopBar';
+ import { ReaderBottomBar } from '../reader/ReaderBottomBar';
+ import { usePdfDocument } from '../reader/usePdfDocument';
+ import { useReadingProgress } from '../reader/useReadingProgress';
++import { useHighlights } from '../reader/useHighlights';
+ import { useAnnotations } from '../reader/useAnnotations';
+ import { useZoomGestures, type FitMode } from '../reader/useZoomGestures';
+ import type { ReaderLayout, ThemeMode } from '../types';
+@@ -316,6 +317,8 @@ function Reader({
+     deleteNoteMutation,
+   } = useAnnotations(bookId, currentPage);
+ 
++  const marks = useHighlights(bookId!, rotation);
++
+   // Keyboard shortcuts
+   useEffect(() => {
+     const onKeyDown = (e: KeyboardEvent) => {
+@@ -476,6 +479,11 @@ function Reader({
+           outline={outline}
+           bookmarks={bookmarks}
+           notes={notes}
++          bookTitle={bookQuery.data?.title ?? 'Book'}
++          book={bookQuery.data}
++          highlights={marks.highlights}
++          onHighlightNote={(id, note) => marks.setNote.mutate({ id, note })}
++          onDeleteHighlight={(id) => marks.remove.mutate(id)}
+           onGoToPage={goToPage}
+           onAddBookmark={(label) => addBookmarkMutation.mutate(label)}
+           onDeleteBookmark={(id) => deleteBookmarkMutation.mutate(id)}
+@@ -578,6 +586,7 @@ function Reader({
+                     active={visiblePages.has(p) || Math.abs(p - currentPage) <= 1}
+                     onPageSize={handlePageSize}
+                     className="book-cover-frame"
++                    highlights={marks.byPage.get(p)}
+                   />
+                 </div>
+               ))}
+@@ -598,12 +607,25 @@ function Reader({
+                   active
+                   onPageSize={handlePageSize}
+                   className="book-cover-frame"
++                  highlights={marks.byPage.get(p)}
+                 />
+               ))}
+             </div>
+           )}
+         </div>
+ 
++        {marks.selected && (
++          <button
++            type="button"
++            onPointerDown={(e) => e.preventDefault()}
++            onClick={() => marks.add.mutate(marks.selected!)}
++            disabled={marks.add.isPending}
++            className="btn-primary text-xs absolute bottom-24 left-1/2 -translate-x-1/2 z-50"
++          >
++            Highlight
++          </button>
++        )}
++
+         {/* Quiet persistent reading indicator when chrome is hidden (Apple Books / Kindle pattern) */}
+         {!toolbarVisible && numPages > 0 && (
+           <div className="absolute bottom-0 left-0 right-0 z-20 pointer-events-none pb-safe">
+diff --git a/frontend/src/pages/SettingsPage.tsx b/frontend/src/pages/SettingsPage.tsx
+index 458c42f..adba846 100644
+--- a/frontend/src/pages/SettingsPage.tsx
++++ b/frontend/src/pages/SettingsPage.tsx
+@@ -1,4 +1,5 @@
+ import { useState } from 'react';
++import { Link } from 'react-router-dom';
+ import { useMutation, useQueryClient } from '@tanstack/react-query';
+ import { FolderOpen, LogOut, RefreshCw } from 'lucide-react';
+ import { api } from '../services/api';
+@@ -27,6 +28,7 @@ export function SettingsPage({
+   const [folderModalOpen, setFolderModalOpen] = useState(false);
+   const queryClient = useQueryClient();
+   const { notify } = useToast();
++  const [confirmDelete, setConfirmDelete] = useState(false);
+ 
+   const syncMutation = useMutation({
+     mutationFn: api.syncBooks,
+@@ -162,6 +164,42 @@ export function SettingsPage({
+         </div>
+       </section>
+ 
++      <section className="space-y-3 pt-6 border-t border-border">
++        <div className="flex flex-wrap gap-4 text-sm underline">
++          <Link to="/stats">Reading stats</Link>
++          <Link to="/offline">Saved books</Link>
++          <Link to="/privacy">Privacy</Link>
++        </div>
++        {confirmDelete ? (
++          <div className="border border-border p-4 space-y-3">
++            <p className="text-sm">
++              This permanently deletes your notes, highlights, progress and collections. Your Drive files stay.
++            </p>
++            <div className="flex gap-2">
++              <button
++                type="button"
++                className="btn-primary"
++                onClick={() =>
++                  api
++                    .deleteAccount()
++                    .then(() => window.location.assign('/login'))
++                    .catch(() => notify('Could not delete the account. Try again.'))
++                }
++              >
++                Delete permanently
++              </button>
++              <button type="button" className="btn-secondary" onClick={() => setConfirmDelete(false)}>
++                Cancel
++              </button>
++            </div>
++          </div>
++        ) : (
++          <button type="button" className="btn-secondary" onClick={() => setConfirmDelete(true)}>
++            Delete account
++          </button>
++        )}
++      </section>
++
+       <DriveFolderModal
+         open={folderModalOpen}
+         onClose={() => setFolderModalOpen(false)}
+diff --git a/frontend/src/pages/StatsPage.tsx b/frontend/src/pages/StatsPage.tsx
+new file mode 100644
+index 0000000..d8e628d
+--- /dev/null
++++ b/frontend/src/pages/StatsPage.tsx
+@@ -0,0 +1,45 @@
++import { useQuery } from '@tanstack/react-query';
++import { Link } from 'react-router-dom';
++import { api } from '../services/api';
++
++export function StatsPage() {
++  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
++  const { data, isError } = useQuery({ queryKey: ['stats'], queryFn: () => api.getStats(tz), staleTime: 0 });
++  const days = (n: number) => `${n} ${n === 1 ? 'day' : 'days'}`;
++
++  return (
++    <div className="space-y-6 max-w-2xl">
++      <h1 className="text-2xl font-semibold tracking-tight">Reading stats</h1>
++      {isError && <p className="text-sm text-fg-secondary">Stats could not load. Check your connection.</p>}
++      {data && (
++        <>
++          <dl className="border border-border divide-y divide-border">
++            {[
++              ['Current streak', days(data.currentStreak)],
++              ['Longest streak', days(data.longestStreak)],
++              ['Days you opened a book', days(data.daysRead)],
++            ].map(([label, value]) => (
++              <div key={label} className="flex justify-between px-4 py-3 text-sm">
++                <dt className="text-fg-secondary">{label}</dt>
++                <dd className="tabular-nums">{value}</dd>
++              </div>
++            ))}
++          </dl>
++          <section className="space-y-2">
++            <h2 className="text-sm font-semibold">Recently finished</h2>
++            {data.finished.length === 0 && (
++              <p className="text-sm text-fg-secondary">Books appear here once you reach the last page.</p>
++            )}
++            <ul className="divide-y divide-border">
++              {data.finished.map((b) => (
++                <li key={b.bookId} className="py-2.5 text-sm">
++                  <Link to={`/read/${b.bookId}`} className="hover:underline">{b.title}</Link>
++                </li>
++              ))}
++            </ul>
++          </section>
++        </>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/reader/HighlightList.tsx b/frontend/src/reader/HighlightList.tsx
+new file mode 100644
+index 0000000..e4da4ea
+--- /dev/null
++++ b/frontend/src/reader/HighlightList.tsx
+@@ -0,0 +1,38 @@
++import { Trash2 } from 'lucide-react';
++import type { Highlight } from '../types';
++
++export function HighlightList({ highlights, onSelect, onNote, onDelete }: {
++  highlights: Highlight[];
++  onSelect: (page: number) => void;
++  onNote: (id: string, note: string) => void;
++  onDelete: (id: string) => void;
++}) {
++  if (!highlights.length) {
++    return <p className="text-xs text-fg-muted py-3">Select text on a page to highlight it.</p>;
++  }
++  return (
++    <ul className="space-y-2.5 mb-4">
++      {highlights.map((h) => (
++        <li key={h.id} className="border border-border rounded-sm p-3 space-y-2">
++          <div className="flex items-center justify-between">
++            <button type="button" onClick={() => onSelect(h.pageNumber)} className="text-[11px] text-fg-secondary">
++              Page {h.pageNumber}
++            </button>
++            <button type="button" onClick={() => onDelete(h.id)} className="btn-icon min-w-[32px] min-h-[32px]" aria-label="Delete highlight">
++              <Trash2 className="w-3.5 h-3.5" />
++            </button>
++          </div>
++          <blockquote className="text-xs text-fg border-l-2 border-border-strong pl-2 break-words">{h.selectedText}</blockquote>
++          <textarea
++            defaultValue={h.note}
++            placeholder="Add a note"
++            aria-label="Highlight note"
++            rows={2}
++            className="input-field text-xs"
++            onBlur={(e) => e.target.value.trim() !== h.note && onNote(h.id, e.target.value.trim())}
++          />
++        </li>
++      ))}
++    </ul>
++  );
++}
+diff --git a/frontend/src/reader/OfflineButton.tsx b/frontend/src/reader/OfflineButton.tsx
+new file mode 100644
+index 0000000..eb41f06
+--- /dev/null
++++ b/frontend/src/reader/OfflineButton.tsx
+@@ -0,0 +1,34 @@
++import { useEffect, useState } from 'react';
++import { api } from '../services/api';
++import { removeBook, savedBook } from '../lib/offline';
++import { useToast } from '../components/Toast';
++import type { Book } from '../types';
++
++export function OfflineButton({ book }: { book: Book }) {
++  const [saved, setSaved] = useState(false);
++  const [busy, setBusy] = useState(false);
++  const { notify } = useToast();
++  useEffect(() => {
++    void savedBook(book.id).then((b) => setSaved(Boolean(b)));
++  }, [book.id]);
++  if (!('caches' in window)) return null;
++
++  const toggle = async () => {
++    setBusy(true);
++    try {
++      if (saved) await removeBook(book.id);
++      else await api.saveOffline(book);
++      setSaved(!saved);
++      notify(saved ? 'Offline copy removed' : 'Saved for offline reading');
++    } catch {
++      notify('Could not save this book. Check your connection and free space.');
++    } finally {
++      setBusy(false);
++    }
++  };
++  return (
++    <button type="button" onClick={toggle} disabled={busy} className="btn-secondary text-xs m-3 min-h-[40px] shrink-0">
++      {busy ? 'Working...' : saved ? 'Remove offline copy' : 'Save for offline'}
++    </button>
++  );
++}
+diff --git a/frontend/src/reader/PdfPageCanvas.tsx b/frontend/src/reader/PdfPageCanvas.tsx
+index 9e69deb..462b320 100644
+--- a/frontend/src/reader/PdfPageCanvas.tsx
++++ b/frontend/src/reader/PdfPageCanvas.tsx
+@@ -1,6 +1,8 @@
+ import React, { useEffect, useRef, useState } from 'react';
+ import { TextLayer, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
+ import { isCancelledRenderError } from './pdfEngine';
++import { rotateRect } from '../lib/geometry';
++import type { Highlight } from '../types';
+ 
+ // Stay safely under iOS Safari's 16,777,216 px (4096x4096) hard canvas cap so
+ // zooming in on Retina phones never blanks out or crashes the WebKit tab.
+@@ -29,6 +31,7 @@ interface PdfPageCanvasProps {
+   active: boolean; // When false, releases canvas backing memory!
+   onPageSize?: (pageNumber: number, width: number, height: number) => void;
+   className?: string;
++  highlights?: Highlight[];
+ }
+ 
+ /**
+@@ -49,6 +52,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
+   active,
+   onPageSize,
+   className = '',
++  highlights,
+ }: PdfPageCanvasProps) {
+   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+   const textLayerRef = useRef<HTMLDivElement | null>(null);
+@@ -242,6 +246,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
+ 
+   return (
+     <div
++      data-pdf-page={pageNumber}
+       className={`relative bg-white shrink-0 overflow-hidden ${className}`}
+       style={{
+         width: `${safeWidth}px`,
+@@ -255,6 +260,19 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
+         style={{ opacity: hasBitmap ? 1 : 0 }}
+       />
+ 
++      {highlights?.flatMap((h) =>
++        h.rects.map((rect, i) => {
++          const r = rotateRect(rect, normalizedRot);
++          return (
++            <div
++              key={`${h.id}-${i}`}
++              className="absolute pointer-events-none bg-neutral-500/35"
++              style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` }}
++            />
++          );
++        })
++      )}
++
+       {/* Transparent aligned text runs for desktop drag-select & mobile long-press copy */}
+       <div ref={textLayerRef} className="textLayer" />
+ 
+diff --git a/frontend/src/reader/ReaderSidebar.tsx b/frontend/src/reader/ReaderSidebar.tsx
+index 00741fa..6c7d2f2 100644
+--- a/frontend/src/reader/ReaderSidebar.tsx
++++ b/frontend/src/reader/ReaderSidebar.tsx
+@@ -3,6 +3,8 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
+ import {
+   Bookmark as BookmarkIcon,
+   Check,
++  Download,
++  Search,
+   Grid,
+   ListTree,
+   Pencil,
+@@ -13,8 +15,13 @@ import {
+ import type { Bookmark, Note } from '../types';
+ import type { OutlineNode } from './pdfEngine';
+ import { isCancelledRenderError } from './pdfEngine';
++import { SearchPanel } from './SearchPanel';
++import { downloadAnnotations } from '../lib/exportNotes';
++import { HighlightList } from './HighlightList';
++import { OfflineButton } from './OfflineButton';
++import type { Book, Highlight } from '../types';
+ 
+-export type SidebarTab = 'toc' | 'thumbs' | 'bookmarks' | 'notes';
++export type SidebarTab = 'toc' | 'thumbs' | 'bookmarks' | 'notes' | 'search';
+ 
+ interface ReaderSidebarProps {
+   open: boolean;
+@@ -29,6 +36,11 @@ interface ReaderSidebarProps {
+   outline: OutlineNode[];
+   bookmarks: Bookmark[];
+   notes: Note[];
++  bookTitle: string;
++  book: Book | undefined;
++  highlights: Highlight[];
++  onHighlightNote: (id: string, note: string) => void;
++  onDeleteHighlight: (id: string) => void;
+   onGoToPage: (page: number) => void;
+   onAddBookmark: (label: string) => void;
+   onDeleteBookmark: (id: string) => void;
+@@ -42,6 +54,7 @@ const TAB_TITLES: Record<SidebarTab, string> = {
+   thumbs: 'Pages',
+   bookmarks: 'Bookmarks',
+   notes: 'Notes',
++  search: 'Search',
+ };
+ 
+ const ThumbnailItem = React.memo(function ThumbnailItem({
+@@ -201,6 +214,11 @@ export function ReaderSidebar({
+   outline,
+   bookmarks,
+   notes,
++  bookTitle,
++  book,
++  highlights,
++  onHighlightNote,
++  onDeleteHighlight,
+   onGoToPage,
+   onAddBookmark,
+   onDeleteBookmark,
+@@ -236,6 +254,7 @@ export function ReaderSidebar({
+     { id: 'thumbs', label: 'Pages', icon: Grid },
+     { id: 'bookmarks', label: 'Marks', icon: BookmarkIcon, count: bookmarks.length || undefined },
+     { id: 'notes', label: 'Notes', icon: StickyNote, count: notes.length || undefined },
++    { id: 'search', label: 'Find', icon: Search },
+   ];
+ 
+   const handleSelectPage = (p: number) => {
+@@ -276,9 +295,9 @@ export function ReaderSidebar({
+           </button>
+         </div>
+ 
+-        {/* Balanced 4-column icon-over-label segmented tabs (zero truncation at 256px) */}
++        {/* Balanced 5-column icon-over-label segmented tabs (zero truncation at 256px) */}
+         <div
+-          className="grid grid-cols-4 border-b border-border shrink-0"
++          className="grid grid-cols-5 border-b border-border shrink-0"
+           role="tablist"
+           aria-label="Sidebar sections"
+         >
+@@ -338,6 +357,31 @@ export function ReaderSidebar({
+             </div>
+           )}
+ 
++          {/* Stays mounted so results survive switching tabs */}
++          <div hidden={activeTab !== 'search'}>
++            <SearchPanel key={doc.fingerprints[0]} doc={doc} onSelect={handleSelectPage} />
++          </div>
++
++          {(activeTab === 'bookmarks' || activeTab === 'notes') && bookmarks.length + notes.length + highlights.length > 0 && (
++            <button
++              type="button"
++              onClick={() => downloadAnnotations(bookTitle, bookmarks, notes, highlights)}
++              className="btn-secondary text-xs w-full min-h-[40px] mb-3 gap-2"
++            >
++              <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
++              Export notes and bookmarks
++            </button>
++          )}
++
++          {activeTab === 'notes' && (
++            <HighlightList
++              highlights={highlights}
++              onSelect={handleSelectPage}
++              onNote={onHighlightNote}
++              onDelete={onDeleteHighlight}
++            />
++          )}
++
+           {activeTab === 'bookmarks' && (
+             <div className="space-y-4">
+               <form
+@@ -495,6 +539,8 @@ export function ReaderSidebar({
+           )}
+         </div>
+ 
++        {book && <OfflineButton book={book} />}
++
+         {/* Desktop resize handle */}
+         <div
+           onMouseDown={startResize}
+diff --git a/frontend/src/reader/SearchPanel.tsx b/frontend/src/reader/SearchPanel.tsx
+new file mode 100644
+index 0000000..de0b09c
+--- /dev/null
++++ b/frontend/src/reader/SearchPanel.tsx
+@@ -0,0 +1,75 @@
++import { useEffect, useRef, useState } from 'react';
++import type { PDFDocumentProxy } from 'pdfjs-dist';
++import { findSnippet } from '../lib/search';
++
++/** Searches the open book page by page. Scanned pages have no text to find. */
++export function SearchPanel({ doc, onSelect }: { doc: PDFDocumentProxy; onSelect: (p: number) => void }) {
++  const [query, setQuery] = useState('');
++  const [hits, setHits] = useState<{ page: number; snippet: string }[]>([]);
++  const [status, setStatus] = useState('');
++  const run = useRef(0);
++
++  // Stops a running search when the reader closes.
++  useEffect(() => () => void run.current++, []);
++
++  const search = async () => {
++    const id = ++run.current;
++    const term = query.trim();
++    setHits([]);
++    setStatus('');
++    if (!term) return;
++    let found = 0;
++    try {
++      for (let p = 1; p <= doc.numPages; p++) {
++        setStatus(`Searching page ${p} of ${doc.numPages}`);
++        const content = await (await doc.getPage(p)).getTextContent();
++        if (id !== run.current) return;
++        const text = content.items
++          .map((item) => ('str' in item ? item.str + (item.hasEOL ? ' ' : '') : ''))
++          .join('');
++        const snippet = findSnippet(text, term);
++        if (snippet) {
++          found++;
++          setHits((prev) => [...prev, { page: p, snippet }]);
++        }
++      }
++      setStatus(found ? `Found on ${found} ${found === 1 ? 'page' : 'pages'}` : 'No matches found');
++    } catch {
++      if (id === run.current) setStatus('Search stopped. Try again.');
++    }
++  };
++
++  return (
++    <div className="space-y-3">
++      <form
++        onSubmit={(e) => {
++          e.preventDefault();
++          void search();
++        }}
++        className="flex gap-2"
++      >
++        <input
++          value={query}
++          onChange={(e) => setQuery(e.target.value)}
++          placeholder="Search this book"
++          aria-label="Search this book"
++          className="input-field text-xs min-h-[40px] py-1.5"
++        />
++        <button type="submit" className="btn-primary text-xs px-3.5 min-h-[40px] shrink-0">
++          Find
++        </button>
++      </form>
++      <p className="text-xs text-fg-muted" role="status">{status}</p>
++      <ul className="divide-y divide-border">
++        {hits.map((hit) => (
++          <li key={hit.page}>
++            <button type="button" onClick={() => onSelect(hit.page)} className="w-full text-left py-2.5">
++              <span className="block text-[11px] text-fg-muted tabular-nums">Page {hit.page}</span>
++              <span className="block text-xs text-fg break-words">{hit.snippet}</span>
++            </button>
++          </li>
++        ))}
++      </ul>
++    </div>
++  );
++}
+diff --git a/frontend/src/reader/pdfEngine.ts b/frontend/src/reader/pdfEngine.ts
+index 0b23b6e..8fe1872 100644
+--- a/frontend/src/reader/pdfEngine.ts
++++ b/frontend/src/reader/pdfEngine.ts
+@@ -24,7 +24,8 @@ export interface ExtractedPdfMetadata {
+  * Opens a remote PDF stream using HTTP Range requests so PDF.js only downloads
+  * the byte ranges needed for the current view.
+  */
+-export function openPdfStream(url: string) {
++export function openPdfStream(url: string, data?: ArrayBuffer) {
++  if (data) return pdfjsLib.getDocument({ data, isEvalSupported: false });
+   const token = getSessionToken();
+   return pdfjsLib.getDocument({
+     url,
+diff --git a/frontend/src/reader/useHighlights.ts b/frontend/src/reader/useHighlights.ts
+new file mode 100644
+index 0000000..989a91f
+--- /dev/null
++++ b/frontend/src/reader/useHighlights.ts
+@@ -0,0 +1,69 @@
++import { useEffect, useMemo, useState } from 'react';
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
++import { api } from '../services/api';
++import { useToast } from '../components/Toast';
++import { rotateRect, type Rect } from '../lib/geometry';
++import type { Highlight } from '../types';
++
++interface Selected { page: number; text: string; rects: Rect[] }
++
++/** Highlights of one book, plus the text selection that can become one. */
++export function useHighlights(bookId: string, rotation: number) {
++  const queryClient = useQueryClient();
++  const { notify } = useToast();
++  const queryKey = ['highlights', bookId];
++  const query = useQuery({ queryKey, queryFn: () => api.listHighlights(bookId) });
++  const highlights = useMemo(() => query.data?.highlights ?? [], [query.data]);
++  const byPage = useMemo(() => {
++    const map = new Map<number, Highlight[]>();
++    for (const h of highlights) map.set(h.pageNumber, [...(map.get(h.pageNumber) ?? []), h]);
++    return map;
++  }, [highlights]);
++
++  const [selected, setSelected] = useState<Selected | null>(null);
++  useEffect(() => {
++    const onChange = () => {
++      const sel = window.getSelection();
++      const text = sel?.toString().trim();
++      const anchor = sel?.anchorNode?.parentElement?.closest<HTMLElement>('[data-pdf-page]');
++      if (!sel || !text || !anchor || !sel.rangeCount) return setSelected(null);
++      const box = anchor.getBoundingClientRect();
++      const clamp = (v: number) => Math.min(1, Math.max(0, v));
++      // A selection running onto the next page is cut at this page's edge.
++      const rects = Array.from(sel.getRangeAt(0).getClientRects())
++        .filter((r) => r.width > 1 && r.bottom > box.top && r.top < box.bottom)
++        .slice(0, 200)
++        .map((r) => {
++          const x = clamp((r.left - box.left) / box.width);
++          const y = clamp((r.top - box.top) / box.height);
++          const shown = { x, y, w: clamp((r.right - box.left) / box.width) - x, h: clamp((r.bottom - box.top) / box.height) - y };
++          return rotateRect(shown, -rotation);
++        })
++        // Rotation arithmetic can leave values like -1e-17.
++        .map((r) => ({ x: clamp(r.x), y: clamp(r.y), w: clamp(r.w), h: clamp(r.h) }));
++      setSelected(rects.length ? { page: Number(anchor.dataset.pdfPage), text: text.slice(0, 3000), rects } : null);
++    };
++    document.addEventListener('selectionchange', onChange);
++    return () => document.removeEventListener('selectionchange', onChange);
++  }, [rotation]);
++
++  const refresh = () => queryClient.invalidateQueries({ queryKey });
++  const onError = () => notify('Could not save the highlight. Check your connection.');
++  const add = useMutation({
++    mutationFn: (s: Selected) => api.createHighlight(bookId, s.page, s.rects, s.text),
++    onSuccess: () => {
++      window.getSelection()?.removeAllRanges();
++      notify('Highlighted');
++      return refresh();
++    },
++    onError,
++  });
++  const setNote = useMutation({
++    mutationFn: ({ id, note }: { id: string; note: string }) => api.updateHighlight(id, note),
++    onSuccess: refresh,
++    onError,
++  });
++  const remove = useMutation({ mutationFn: api.deleteHighlight, onSuccess: refresh, onError });
++
++  return { highlights, byPage, selected, add, setNote, remove };
++}
+diff --git a/frontend/src/reader/usePdfDocument.ts b/frontend/src/reader/usePdfDocument.ts
+index f6afc8d..b46bb4c 100644
+--- a/frontend/src/reader/usePdfDocument.ts
++++ b/frontend/src/reader/usePdfDocument.ts
+@@ -10,6 +10,7 @@ import {
+   type OutlineNode,
+   type PDFDocumentProxy,
+ } from './pdfEngine';
++import { savedPdf } from '../lib/offline';
+ 
+ /** Streams the PDF and exposes its outline, page ratios and load state. */
+ export function usePdfDocument(bookId: string | undefined) {
+@@ -37,7 +38,10 @@ export function usePdfDocument(bookId: string | undefined) {
+     setPdfError(null);
+     setLoadProgress(0);
+ 
+-    loadingTask = openPdfStream(api.bookContentUrl(bookId));
++    const open = async () => {
++      const saved = await savedPdf(bookId).catch(() => null);
++      if (!active) return;
++      loadingTask = openPdfStream(api.bookContentUrl(bookId), saved ?? undefined);
+     loadingTask.onProgress = (p: { loaded: number; total: number }) => {
+       if (!active || !p.total) return;
+       setLoadProgress(Math.min(100, Math.round((p.loaded / p.total) * 100)));
+@@ -104,6 +108,8 @@ export function usePdfDocument(bookId: string | undefined) {
+         const message = err instanceof Error ? err.message : 'Unable to open PDF.';
+         setPdfError(message);
+       });
++    };
++    void open();
+ 
+     return () => {
+       active = false;
+diff --git a/frontend/src/services/api.ts b/frontend/src/services/api.ts
+index fb4afd9..8cc07de 100644
+--- a/frontend/src/services/api.ts
++++ b/frontend/src/services/api.ts
+@@ -4,6 +4,7 @@ import type {
+   BooksResponse,
+   Collection,
+   DriveFolder,
++  Highlight,
+   HistoryEntry,
+   Note,
+   ReadingProgress,
+@@ -11,6 +12,8 @@ import type {
+   SyncResult,
+   UserProfile,
+ } from '../types';
++import * as offline from '../lib/offline';
++import type { Rect } from '../lib/geometry';
+ import { clearVerifier, createChallenge, readVerifier } from '../lib/pkce';
+ 
+ const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
+@@ -116,8 +119,15 @@ export const api = {
+     try {
+       const profile = await request<UserProfile>('/api/auth/me');
+       setCSRFToken(profile.csrfToken);
++      await offline.rememberProfile(profile);
++      void api.flushProgress();
+       return profile;
+     } catch (err) {
++      const cached = offline.cachedProfile<UserProfile>();
++      if (offline.isNetworkError(err) && cached) {
++        setCSRFToken(cached.csrfToken);
++        return cached;
++      }
+       if (err instanceof ApiError && err.status === 401) {
+         setSessionToken('');
+         setCSRFToken('');
+@@ -146,6 +156,50 @@ export const api = {
+     } finally {
+       setSessionToken('');
+       setCSRFToken('');
++      await offline.clearOfflineData();
++    }
++  },
++  deleteAccount: async (): Promise<void> => {
++    await request('/api/account', { method: 'DELETE' });
++    setSessionToken('');
++    setCSRFToken('');
++    await offline.clearOfflineData();
++  },
++  getStats: (tz: string) =>
++    request<{
++      currentStreak: number;
++      longestStreak: number;
++      daysRead: number;
++      finished: { bookId: string; title: string; finishedAt: string }[];
++    }>(`/api/reading/stats?tz=${encodeURIComponent(tz)}`),
++  listHighlights: (bookId: string) =>
++    request<{ highlights: Highlight[] }>(`/api/books/${bookId}/highlights`),
++  createHighlight: (bookId: string, pageNumber: number, rects: Rect[], selectedText: string) =>
++    request<Highlight>(`/api/books/${bookId}/highlights`, {
++      method: 'POST',
++      body: JSON.stringify({ pageNumber, rects, selectedText }),
++    }),
++  updateHighlight: (id: string, note: string) =>
++    request(`/api/highlights/${id}`, { method: 'PATCH', body: JSON.stringify({ note }) }),
++  deleteHighlight: (id: string) => request(`/api/highlights/${id}`, { method: 'DELETE' }),
++  saveOffline: async (book: Book) =>
++    offline.saveBook(book.id, book, apiUrl(`/api/books/${book.id}/content`),
++      sessionToken ? { Authorization: `Bearer ${sessionToken}` } : {}),
++  flushProgress: async () => {
++    for (const [bookId, p] of Object.entries(offline.pendingProgress())) {
++      try {
++        // Another device may have read further since this was queued.
++        const server = await request<ReadingProgress>(`/api/books/${bookId}/progress`);
++        if (server.percentage === 0 || server.updatedAt < p.at) {
++          await request(`/api/books/${bookId}/progress`, {
++            method: 'PUT',
++            body: JSON.stringify({ currentPage: p.currentPage, totalPages: p.totalPages }),
++          });
++        }
++        offline.setPending(bookId, null);
++      } catch (err) {
++        if (err instanceof ApiError && err.status === 404) offline.setPending(bookId, null);
++      }
+     }
+   },
+   startGoogleLogin: async (returnTo = '/'): Promise<void> => {
+@@ -186,7 +240,12 @@ export const api = {
+   listBookFolders: () => request<{ folders: string[] }>('/api/books/folders'),
+   recentBooks: (limit = 10) =>
+     request<{ books: Book[] }>(`/api/books/recent?limit=${limit}`),
+-  getBook: (id: string) => request<Book>(`/api/books/${id}`),
++  getBook: (id: string) =>
++    request<Book>(`/api/books/${id}`).catch(async (err) => {
++      const saved = offline.isNetworkError(err) ? await offline.savedBook<Book>(id) : null;
++      if (!saved) throw err;
++      return saved;
++    }),
+   updateBook: (
+     id: string,
+     payload: Partial<Pick<Book, 'title' | 'author' | 'subject' | 'description' | 'pageCount'>> & {
+@@ -197,7 +256,21 @@ export const api = {
+       method: 'PATCH',
+       body: JSON.stringify(payload),
+     }),
+-  syncBooks: () => request<SyncResult>('/api/books/sync', { method: 'POST' }),
++  // Sync runs in the background on the server; poll until it ends.
++  syncBooks: async (): Promise<SyncResult> => {
++    type Job = { running: boolean; result?: SyncResult; error?: string; message?: string; status?: number };
++    let job = await request<Job>('/api/books/sync', { method: 'POST' });
++    while (job.running) {
++      await new Promise((resolve) => setTimeout(resolve, 2000));
++      job = await request<Job>('/api/books/sync');
++    }
++    if (job.result) return job.result;
++    throw new ApiError(
++      job.status ?? 502,
++      job.error ?? 'sync_failed',
++      job.message ?? 'Sync was interrupted. Please try again.'
++    );
++  },
+   bookContentUrl: (id: string) => apiUrl(`/api/books/${id}/content`),
+   bookCoverUrl: (id: string, version?: string) =>
+     apiUrl(`/api/books/${id}/cover${version ? `?v=${encodeURIComponent(version)}` : ''}`),
+@@ -209,7 +282,13 @@ export const api = {
+     }),
+ 
+   // Reading Progress
+-  getProgress: (bookId: string) => request<ReadingProgress>(`/api/books/${bookId}/progress`),
++  getProgress: (bookId: string) =>
++    request<ReadingProgress>(`/api/books/${bookId}/progress`).catch(async (err) => {
++      const saved = offline.isNetworkError(err) ? await offline.savedBook<Book>(bookId) : null;
++      if (!saved) throw err;
++      const p = offline.pendingProgress()[bookId];
++      return { bookId, currentPage: p?.currentPage ?? saved.currentPage } as ReadingProgress;
++    }),
+   saveProgress: (
+     bookId: string,
+     payload: { currentPage: number; totalPages: number; scrollOffset?: number; logHistory?: boolean },
+@@ -219,6 +298,15 @@ export const api = {
+       method: 'PUT',
+       body: JSON.stringify(payload),
+       keepalive,
++    }).catch((err) => {
++      if (offline.isNetworkError(err)) {
++        offline.setPending(bookId, {
++          currentPage: payload.currentPage,
++          totalPages: payload.totalPages,
++          at: new Date().toISOString(),
++        });
++      }
++      throw err;
+     }),
+   getHistory: (limit = 30) =>
+     request<{ history: HistoryEntry[] }>(`/api/reading/history?limit=${limit}`),
+diff --git a/frontend/src/types.ts b/frontend/src/types.ts
+index a19044b..24b6fd4 100644
+--- a/frontend/src/types.ts
++++ b/frontend/src/types.ts
+@@ -98,6 +98,15 @@ export interface Note {
+   updatedAt: string;
+ }
+ 
++export interface Highlight {
++  id: string;
++  pageNumber: number;
++  rects: { x: number; y: number; w: number; h: number }[];
++  selectedText: string;
++  note: string;
++  createdAt: string;
++}
++
+ export interface Collection {
+   id: string;
+   name: string;

@@ -98,6 +98,15 @@ export interface Note {
   updatedAt: string;
 }
 
+export interface Highlight {
+  id: string;
+  pageNumber: number;
+  rects: { x: number; y: number; w: number; h: number }[];
+  selectedText: string;
+  note: string;
+  createdAt: string;
+}
+
 export interface Collection {
   id: string;
   name: string;

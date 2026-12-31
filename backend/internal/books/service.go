@@ -462,7 +462,14 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 		return nil, ErrFolderNotSelected
 	}
 
-	pdfs, truncated, err := s.drive.WalkPDFs(ctx, userID, ga.RootFolderID)
+	if res, ok := s.syncIncremental(ctx, userID, ga.RootFolderID); ok {
+		_ = s.auth.MarkSynced(ctx, userID)
+		return res, nil
+	}
+	// Taken before the walk so changes made during it are seen next time.
+	token, tokenErr := s.drive.StartPageToken(ctx, userID)
+
+	pdfs, folders, truncated, err := s.drive.Walk(ctx, userID, ga.RootFolderID)
 	if err != nil {
 		return nil, err
 	}
@@ -482,57 +489,8 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 
 	for _, item := range pdfs {
 		seen = append(seen, item.File.ID)
-		cleanTitle := TitleFromFilename(item.File.Name)
-
-		var existingID, oldTitle, oldFilename string
-		var isDeleted, metadataEdited bool
-		err := tx.QueryRow(ctx, `
-			SELECT id, is_deleted, metadata_edited, title, original_filename
-			FROM books
-			WHERE user_id = $1 AND drive_file_id = $2
-		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited, &oldTitle, &oldFilename)
-
-		if errors.Is(err, pgx.ErrNoRows) {
-			_, err = tx.Exec(ctx, `
-				INSERT INTO books (
-					user_id, drive_file_id, drive_folder_id, folder_path, original_filename,
-					title, file_size, mime_type, md5_checksum, drive_thumbnail_link, drive_modified_at
-				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-			`, userID, item.File.ID, item.FolderID, item.FolderPath, item.File.Name,
-				cleanTitle, item.File.Size, item.File.MimeType, item.File.MD5Checksum,
-				item.File.ThumbnailLink, item.File.ModifiedTime)
-			if err != nil {
-				return nil, fmt.Errorf("insert book %s: %w", item.File.Name, err)
-			}
-			result.Added++
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("lookup book %s: %w", item.File.ID, err)
-		}
-
-		// Follow a Drive rename only while the title still comes from the old filename.
-		// Manual edits and titles extracted from the PDF are kept.
-		title := oldTitle
-		if !metadataEdited && oldTitle == TitleFromFilename(oldFilename) {
-			title = cleanTitle
-		}
-		_, err = tx.Exec(ctx, `
-			UPDATE books
-			SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
-			    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
-			    drive_modified_at = $8, is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
-			WHERE id = $9
-		`, item.FolderID, item.FolderPath, item.File.Name, title,
-			item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
-			item.File.ModifiedTime, existingID)
-		if err != nil {
-			return nil, fmt.Errorf("update book %s: %w", existingID, err)
-		}
-		if isDeleted {
-			result.Added++
-		} else {
-			result.Updated++
+		if err := upsertBook(ctx, tx, userID, item, result); err != nil {
+			return nil, err
 		}
 	}
 
@@ -566,8 +524,75 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 		return nil, err
 	}
 
+	if tokenErr != nil || truncated {
+		token = ""
+	}
+	s.saveSyncState(ctx, userID, ga.RootFolderID, token, folders)
+
 	_ = s.auth.MarkSynced(ctx, userID)
 	return result, nil
+}
+
+// upsertBook inserts or refreshes one Drive PDF.
+func upsertBook(ctx context.Context, tx pgx.Tx, userID string, item drive.DiscoveredPDF, result *SyncResult) error {
+	cleanTitle := TitleFromFilename(item.File.Name)
+
+	var existingID, oldTitle, oldFilename string
+	var isDeleted, metadataEdited bool
+	err := tx.QueryRow(ctx, `
+			SELECT id, is_deleted, metadata_edited, title, original_filename
+			FROM books
+			WHERE user_id = $1 AND drive_file_id = $2
+		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited, &oldTitle, &oldFilename)
+
+	if errors.Is(err, pgx.ErrNoRows) {
+		_, err = tx.Exec(ctx, `
+				INSERT INTO books (
+					user_id, drive_file_id, drive_folder_id, folder_path, original_filename,
+					title, file_size, mime_type, md5_checksum, drive_thumbnail_link, drive_modified_at
+				) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			`, userID, item.File.ID, item.FolderID, item.FolderPath, item.File.Name,
+			cleanTitle, item.File.Size, item.File.MimeType, item.File.MD5Checksum,
+			item.File.ThumbnailLink, item.File.ModifiedTime)
+		if err != nil {
+			return fmt.Errorf("insert book %s: %w", item.File.Name, err)
+		}
+		result.Added++
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lookup book %s: %w", item.File.ID, err)
+	}
+
+	// Follow a Drive rename only while the title still comes from the old filename.
+	// Manual edits and titles extracted from the PDF are kept.
+	title := oldTitle
+	if !metadataEdited && oldTitle == TitleFromFilename(oldFilename) {
+		title = cleanTitle
+	}
+	_, err = tx.Exec(ctx, `
+			UPDATE books
+			SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
+			    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
+			    drive_modified_at = $8,
+			    cover_data = CASE WHEN md5_checksum <> $6 THEN NULL ELSE cover_data END,
+			    cover_mime_type = CASE WHEN md5_checksum <> $6 THEN '' ELSE cover_mime_type END,
+			    cover_etag = CASE WHEN md5_checksum <> $6 THEN '' ELSE cover_etag END,
+			    page_count = CASE WHEN md5_checksum <> $6 AND NOT metadata_edited THEN 0 ELSE page_count END,
+			    is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
+			WHERE id = $9
+		`, item.FolderID, item.FolderPath, item.File.Name, title,
+		item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
+		item.File.ModifiedTime, existingID)
+	if err != nil {
+		return fmt.Errorf("update book %s: %w", existingID, err)
+	}
+	if isDeleted {
+		result.Added++
+	} else {
+		result.Updated++
+	}
+	return nil
 }
 
 // usablePDFTitle rejects placeholder titles that authoring tools often embed.

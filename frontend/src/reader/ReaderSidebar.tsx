@@ -3,6 +3,8 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import {
   Bookmark as BookmarkIcon,
   Check,
+  Download,
+  Search,
   Grid,
   ListTree,
   Pencil,
@@ -13,8 +15,13 @@ import {
 import type { Bookmark, Note } from '../types';
 import type { OutlineNode } from './pdfEngine';
 import { isCancelledRenderError } from './pdfEngine';
+import { SearchPanel } from './SearchPanel';
+import { downloadAnnotations } from '../lib/exportNotes';
+import { HighlightList } from './HighlightList';
+import { OfflineButton } from './OfflineButton';
+import type { Book, Highlight } from '../types';
 
-export type SidebarTab = 'toc' | 'thumbs' | 'bookmarks' | 'notes';
+export type SidebarTab = 'toc' | 'thumbs' | 'bookmarks' | 'notes' | 'search';
 
 interface ReaderSidebarProps {
   open: boolean;
@@ -29,6 +36,11 @@ interface ReaderSidebarProps {
   outline: OutlineNode[];
   bookmarks: Bookmark[];
   notes: Note[];
+  bookTitle: string;
+  book: Book | undefined;
+  highlights: Highlight[];
+  onHighlightNote: (id: string, note: string) => void;
+  onDeleteHighlight: (id: string) => void;
   onGoToPage: (page: number) => void;
   onAddBookmark: (label: string) => void;
   onDeleteBookmark: (id: string) => void;
@@ -42,6 +54,7 @@ const TAB_TITLES: Record<SidebarTab, string> = {
   thumbs: 'Pages',
   bookmarks: 'Bookmarks',
   notes: 'Notes',
+  search: 'Search',
 };
 
 const ThumbnailItem = React.memo(function ThumbnailItem({
@@ -201,6 +214,11 @@ export function ReaderSidebar({
   outline,
   bookmarks,
   notes,
+  bookTitle,
+  book,
+  highlights,
+  onHighlightNote,
+  onDeleteHighlight,
   onGoToPage,
   onAddBookmark,
   onDeleteBookmark,
@@ -236,6 +254,7 @@ export function ReaderSidebar({
     { id: 'thumbs', label: 'Pages', icon: Grid },
     { id: 'bookmarks', label: 'Marks', icon: BookmarkIcon, count: bookmarks.length || undefined },
     { id: 'notes', label: 'Notes', icon: StickyNote, count: notes.length || undefined },
+    { id: 'search', label: 'Find', icon: Search },
   ];
 
   const handleSelectPage = (p: number) => {
@@ -276,9 +295,9 @@ export function ReaderSidebar({
           </button>
         </div>
 
-        {/* Balanced 4-column icon-over-label segmented tabs (zero truncation at 256px) */}
+        {/* Balanced 5-column icon-over-label segmented tabs (zero truncation at 256px) */}
         <div
-          className="grid grid-cols-4 border-b border-border shrink-0"
+          className="grid grid-cols-5 border-b border-border shrink-0"
           role="tablist"
           aria-label="Sidebar sections"
         >
@@ -336,6 +355,31 @@ export function ReaderSidebar({
                 />
               ))}
             </div>
+          )}
+
+          {/* Stays mounted so results survive switching tabs */}
+          <div hidden={activeTab !== 'search'}>
+            <SearchPanel key={doc.fingerprints[0]} doc={doc} onSelect={handleSelectPage} />
+          </div>
+
+          {(activeTab === 'bookmarks' || activeTab === 'notes') && bookmarks.length + notes.length + highlights.length > 0 && (
+            <button
+              type="button"
+              onClick={() => downloadAnnotations(bookTitle, bookmarks, notes, highlights)}
+              className="btn-secondary text-xs w-full min-h-[40px] mb-3 gap-2"
+            >
+              <Download className="w-3.5 h-3.5" strokeWidth={1.6} />
+              Export notes and bookmarks
+            </button>
+          )}
+
+          {activeTab === 'notes' && (
+            <HighlightList
+              highlights={highlights}
+              onSelect={handleSelectPage}
+              onNote={onHighlightNote}
+              onDelete={onDeleteHighlight}
+            />
           )}
 
           {activeTab === 'bookmarks' && (
@@ -494,6 +538,8 @@ export function ReaderSidebar({
             </div>
           )}
         </div>
+
+        {book && <OfflineButton book={book} />}
 
         {/* Desktop resize handle */}
         <div

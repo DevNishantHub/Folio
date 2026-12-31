@@ -10,6 +10,7 @@ import { ReaderTopBar } from '../reader/ReaderTopBar';
 import { ReaderBottomBar } from '../reader/ReaderBottomBar';
 import { usePdfDocument } from '../reader/usePdfDocument';
 import { useReadingProgress } from '../reader/useReadingProgress';
+import { useHighlights } from '../reader/useHighlights';
 import { useAnnotations } from '../reader/useAnnotations';
 import { useZoomGestures, type FitMode } from '../reader/useZoomGestures';
 import type { ReaderLayout, ThemeMode } from '../types';
@@ -316,6 +317,8 @@ function Reader({
     deleteNoteMutation,
   } = useAnnotations(bookId, currentPage);
 
+  const marks = useHighlights(bookId!, rotation);
+
   // Keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -476,6 +479,11 @@ function Reader({
           outline={outline}
           bookmarks={bookmarks}
           notes={notes}
+          bookTitle={bookQuery.data?.title ?? 'Book'}
+          book={bookQuery.data}
+          highlights={marks.highlights}
+          onHighlightNote={(id, note) => marks.setNote.mutate({ id, note })}
+          onDeleteHighlight={(id) => marks.remove.mutate(id)}
           onGoToPage={goToPage}
           onAddBookmark={(label) => addBookmarkMutation.mutate(label)}
           onDeleteBookmark={(id) => deleteBookmarkMutation.mutate(id)}
@@ -578,6 +586,7 @@ function Reader({
                     active={visiblePages.has(p) || Math.abs(p - currentPage) <= 1}
                     onPageSize={handlePageSize}
                     className="book-cover-frame"
+                    highlights={marks.byPage.get(p)}
                   />
                 </div>
               ))}
@@ -598,11 +607,24 @@ function Reader({
                   active
                   onPageSize={handlePageSize}
                   className="book-cover-frame"
+                  highlights={marks.byPage.get(p)}
                 />
               ))}
             </div>
           )}
         </div>
+
+        {marks.selected && (
+          <button
+            type="button"
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => marks.add.mutate(marks.selected!)}
+            disabled={marks.add.isPending}
+            className="btn-primary text-xs absolute bottom-24 left-1/2 -translate-x-1/2 z-50"
+          >
+            Highlight
+          </button>
+        )}
 
         {/* Quiet persistent reading indicator when chrome is hidden (Apple Books / Kindle pattern) */}
         {!toolbarVisible && numPages > 0 && (

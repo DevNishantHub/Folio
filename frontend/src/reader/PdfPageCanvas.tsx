@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { TextLayer, type PDFDocumentProxy, type RenderTask } from 'pdfjs-dist';
 import { isCancelledRenderError } from './pdfEngine';
+import { rotateRect } from '../lib/geometry';
+import type { Highlight } from '../types';
 
 // Stay safely under iOS Safari's 16,777,216 px (4096x4096) hard canvas cap so
 // zooming in on Retina phones never blanks out or crashes the WebKit tab.
@@ -29,6 +31,7 @@ interface PdfPageCanvasProps {
   active: boolean; // When false, releases canvas backing memory!
   onPageSize?: (pageNumber: number, width: number, height: number) => void;
   className?: string;
+  highlights?: Highlight[];
 }
 
 /**
@@ -49,6 +52,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
   active,
   onPageSize,
   className = '',
+  highlights,
 }: PdfPageCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
@@ -242,6 +246,7 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
 
   return (
     <div
+      data-pdf-page={pageNumber}
       className={`relative bg-white shrink-0 overflow-hidden ${className}`}
       style={{
         width: `${safeWidth}px`,
@@ -254,6 +259,19 @@ export const PdfPageCanvas = React.memo(function PdfPageCanvas({
         className="pdf-canvas w-full h-full pointer-events-none"
         style={{ opacity: hasBitmap ? 1 : 0 }}
       />
+
+      {highlights?.flatMap((h) =>
+        h.rects.map((rect, i) => {
+          const r = rotateRect(rect, normalizedRot);
+          return (
+            <div
+              key={`${h.id}-${i}`}
+              className="absolute pointer-events-none bg-neutral-500/35"
+              style={{ left: `${r.x * 100}%`, top: `${r.y * 100}%`, width: `${r.w * 100}%`, height: `${r.h * 100}%` }}
+            />
+          );
+        })
+      )}
 
       {/* Transparent aligned text runs for desktop drag-select & mobile long-press copy */}
       <div ref={textLayerRef} className="textLayer" />

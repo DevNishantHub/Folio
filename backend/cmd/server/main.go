@@ -18,6 +18,7 @@ import (
 	"github.com/booksgravity/bookreader/backend/internal/crypto"
 	"github.com/booksgravity/bookreader/backend/internal/database"
 	"github.com/booksgravity/bookreader/backend/internal/drive"
+	"github.com/booksgravity/bookreader/backend/internal/errreport"
 	"github.com/booksgravity/bookreader/backend/internal/httpx"
 	"github.com/booksgravity/bookreader/backend/internal/middleware"
 	"github.com/booksgravity/bookreader/backend/internal/reader"
@@ -32,7 +33,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
+	logger := slog.New(errreport.Wrap(
+		slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}),
+		os.Getenv("ERROR_WEBHOOK_URL")))
 	slog.SetDefault(logger)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -111,6 +114,12 @@ func main() {
 		// Auth
 		pr.Post("/api/auth/logout", authHandlers.Logout)
 		pr.Get("/api/auth/me", authHandlers.Me)
+		pr.Delete("/api/account", authHandlers.DeleteAccount)
+		pr.Get("/api/reading/stats", readerHandlers.Stats)
+		pr.Get("/api/books/{id}/highlights", bookmarkHandlers.ListHighlights)
+		pr.Post("/api/books/{id}/highlights", bookmarkHandlers.CreateHighlight)
+		pr.Patch("/api/highlights/{id}", bookmarkHandlers.UpdateHighlight)
+		pr.Delete("/api/highlights/{id}", bookmarkHandlers.DeleteHighlight)
 
 		// Google Drive folder selection
 		pr.Get("/api/drive/folders", driveHandlers.ListFolders)
@@ -121,6 +130,7 @@ func main() {
 		pr.Get("/api/books/folders", booksHandlers.Folders)
 		pr.Get("/api/books/recent", booksHandlers.Recent)
 		pr.Post("/api/books/sync", booksHandlers.Sync)
+		pr.Get("/api/books/sync", booksHandlers.SyncStatus)
 		pr.Get("/api/books/{id}", booksHandlers.Get)
 		pr.Patch("/api/books/{id}", booksHandlers.Update)
 		pr.Get("/api/books/{id}/content", booksHandlers.StreamContent)

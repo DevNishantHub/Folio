@@ -24,7 +24,8 @@ export interface ExtractedPdfMetadata {
  * Opens a remote PDF stream using HTTP Range requests so PDF.js only downloads
  * the byte ranges needed for the current view.
  */
-export function openPdfStream(url: string) {
+export function openPdfStream(url: string, data?: ArrayBuffer) {
+  if (data) return pdfjsLib.getDocument({ data, isEvalSupported: false });
   const token = getSessionToken();
   return pdfjsLib.getDocument({
     url,

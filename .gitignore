@@ -27,3 +27,5 @@ Thumbs.db
 # Local temp data
 tmp/
 *.log
+test-results/
+playwright-report/

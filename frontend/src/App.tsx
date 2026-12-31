@@ -10,6 +10,9 @@ import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { RecentPage } from './pages/RecentPage';
 import { CollectionsPage } from './pages/CollectionsPage';
+import { StatsPage } from './pages/StatsPage';
+import { OfflinePage } from './pages/OfflinePage';
+import { PrivacyPage } from './pages/PrivacyPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 // Code-split PDF.js reader so it never bloats the initial library bundle.
@@ -116,6 +119,23 @@ export function App() {
               )
             }
           />
+          <Route path="/privacy" element={<PrivacyPage />} />
+          {[
+            ['/stats', <StatsPage />] as const,
+            ['/offline', <OfflinePage />] as const,
+          ].map(([path, page]) => (
+            <Route
+              key={path}
+              path={path}
+              element={
+                user ? (
+                  <AppShell theme={theme} onCycleTheme={cycleTheme}>{page}</AppShell>
+                ) : (
+                  <Navigate to="/login" replace />
+                )
+              }
+            />
+          ))}
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>

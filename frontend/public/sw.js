@@ -1,7 +1,7 @@
 /* Folio Service Worker — Static assets & offline shell ONLY.
  * Explicitly NEVER caches /api/ responses or PDF book streams.
  */
-const CACHE_NAME = 'folio-static-v2';
+const CACHE_NAME = 'folio-static-v3';
 const APP_SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icons/icon.svg', '/theme.js'];
 
 self.addEventListener('install', (event) => {
@@ -14,7 +14,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k !== CACHE_NAME && !k.startsWith('folio-offline')).map((k) => caches.delete(k)))
     )
   );
   self.clients.claim();
@@ -39,7 +39,13 @@ self.addEventListener('fetch', (event) => {
   // Navigation requests: network-first, falling back to cached app shell or offline.html.
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request).catch(async () => {
+      fetch(request)
+        .then(async (response) => {
+          // Keep the offline shell in step with the latest deploy.
+          if (response.ok) (await caches.open(CACHE_NAME)).put('/', response.clone());
+          return response;
+        })
+        .catch(async () => {
         const cache = await caches.open(CACHE_NAME);
         return (await cache.match('/')) || (await cache.match('/offline.html'));
       })

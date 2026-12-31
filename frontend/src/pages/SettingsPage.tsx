@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { FolderOpen, LogOut, RefreshCw } from 'lucide-react';
 import { api } from '../services/api';
@@ -27,6 +28,7 @@ export function SettingsPage({
   const [folderModalOpen, setFolderModalOpen] = useState(false);
   const queryClient = useQueryClient();
   const { notify } = useToast();
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   const syncMutation = useMutation({
     mutationFn: api.syncBooks,
@@ -160,6 +162,42 @@ export function SettingsPage({
             Sign Out
           </button>
         </div>
+      </section>
+
+      <section className="space-y-3 pt-6 border-t border-border">
+        <div className="flex flex-wrap gap-4 text-sm underline">
+          <Link to="/stats">Reading stats</Link>
+          <Link to="/offline">Saved books</Link>
+          <Link to="/privacy">Privacy</Link>
+        </div>
+        {confirmDelete ? (
+          <div className="border border-border p-4 space-y-3">
+            <p className="text-sm">
+              This permanently deletes your notes, highlights, progress and collections. Your Drive files stay.
+            </p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() =>
+                  api
+                    .deleteAccount()
+                    .then(() => window.location.assign('/login'))
+                    .catch(() => notify('Could not delete the account. Try again.'))
+                }
+              >
+                Delete permanently
+              </button>
+              <button type="button" className="btn-secondary" onClick={() => setConfirmDelete(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <button type="button" className="btn-secondary" onClick={() => setConfirmDelete(true)}>
+            Delete account
+          </button>
+        )}
       </section>
 
       <DriveFolderModal

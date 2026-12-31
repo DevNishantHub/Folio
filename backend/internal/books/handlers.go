@@ -21,11 +21,12 @@ type Handlers struct {
 	service *Service
 	drive   *drive.Client
 	logger  *slog.Logger
+	jobs    *syncJobs
 }
 
 // NewHandlers constructs books HTTP handlers.
 func NewHandlers(service *Service, driveClient *drive.Client, logger *slog.Logger) *Handlers {
-	return &Handlers{service: service, drive: driveClient, logger: logger}
+	return &Handlers{service: service, drive: driveClient, logger: logger, jobs: newSyncJobs(service.Sync)}
 }
 
 // List handles GET /api/books.
@@ -153,27 +154,6 @@ func (h *Handlers) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, book)
-}
-
-// Sync handles POST /api/books/sync.
-func (h *Handlers) Sync(w http.ResponseWriter, r *http.Request) {
-	sess, _ := auth.FromContext(r.Context())
-	res, err := h.service.Sync(r.Context(), sess.UserID)
-	if err != nil {
-		switch {
-		case errors.Is(err, auth.ErrNoGoogleAccount):
-			httpx.WriteError(w, http.StatusBadRequest, "drive_not_connected", "Connect your Google account first")
-		case errors.Is(err, ErrFolderNotSelected):
-			httpx.WriteError(w, http.StatusBadRequest, "folder_not_selected", "Select a Google Drive library folder first")
-		case errors.Is(err, auth.ErrReauthRequired):
-			httpx.WriteError(w, http.StatusUnauthorized, "drive_reauth_required", "Google session expired. Please reconnect your account.")
-		default:
-			h.logger.Error("sync books", "err", err, "user_id", sess.UserID)
-			httpx.WriteError(w, http.StatusBadGateway, "sync_failed", "Failed to synchronize books from Google Drive")
-		}
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 // GetCover handles GET /api/books/:id/cover.
