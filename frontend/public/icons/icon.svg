@@ -1,8 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
   <rect width="512" height="512" fill="#111111"/>
-  <rect x="116" y="88" width="280" height="336" rx="12" fill="none" stroke="#FFFFFF" stroke-width="24"/>
-  <line x1="176" y1="88" x2="176" y2="424" stroke="#FFFFFF" stroke-width="16"/>
-  <line x1="220" y1="184" x2="340" y2="184" stroke="#AAAAAA" stroke-width="14" stroke-linecap="square"/>
-  <line x1="220" y1="232" x2="320" y2="232" stroke="#AAAAAA" stroke-width="14" stroke-linecap="square"/>
-  <line x1="220" y1="280" x2="296" y2="280" stroke="#AAAAAA" stroke-width="14" stroke-linecap="square"/>
+  <!-- Left leaf -->
+  <path d="M 96 132 C 148 116 204 120 248 142 L 248 394 C 204 372 148 368 96 384 Z" fill="#FFFFFF"/>
+  <!-- Right leaf -->
+  <path d="M 416 132 C 364 116 308 120 264 142 L 264 394 C 308 372 364 368 416 384 Z" fill="#FFFFFF"/>
+  <!-- Stacked page shadow edge -->
+  <path d="M 102 406 C 154 388 210 392 256 416 C 302 392 358 388 410 406" fill="none" stroke="#888888" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Ribbon bookmark cutout -->
+  <path d="M 324 114 L 368 114 L 368 238 L 346 216 L 324 238 Z" fill="#111111"/>
 </svg>

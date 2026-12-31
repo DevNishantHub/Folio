@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { NavLink } from 'react-router-dom';
 import { BookOpen, Clock, FolderKanban, Settings, Sun, Moon, Contrast } from 'lucide-react';
+import { Logo } from './Logo';
 import type { ThemeMode } from '../types';
 
 interface AppShellProps {
@@ -28,9 +29,10 @@ export function AppShell({ children, theme, onCycleTheme }: AppShellProps) {
           <div className="flex items-center gap-8 min-w-0 h-full">
             <NavLink
               to="/"
-              className="text-base font-semibold tracking-tight text-fg shrink-0 flex items-center h-full"
+              className="text-base font-semibold tracking-tight text-fg shrink-0 flex items-center gap-2.5 h-full"
             >
-              Folio
+              <Logo size={24} />
+              <span>Folio</span>
             </NavLink>
 
             <nav className="hidden md:flex items-center gap-6 h-full" aria-label="Primary">

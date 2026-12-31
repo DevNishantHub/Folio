@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom';
+import { Logo } from '../components/Logo';
 
 const LAST_UPDATED = 'December 31, 2026';
 
@@ -73,8 +74,9 @@ export function TermsPage() {
     <div className="min-h-[100dvh] bg-bg text-fg flex flex-col">
       <div className="pt-safe border-b border-border">
         <header className="max-w-3xl w-full mx-auto px-5 sm:px-8 h-14 flex items-center justify-between gap-4">
-          <Link to="/" className="text-base font-semibold tracking-tight text-fg">
-            Folio
+          <Link to="/" className="inline-flex items-center gap-2 text-base font-semibold tracking-tight text-fg">
+            <Logo size={22} />
+            <span>Folio</span>
           </Link>
           <nav className="flex items-center gap-5 text-xs text-fg-secondary" aria-label="Legal navigation">
             <Link to="/privacy" className="hover:text-fg transition-colors">

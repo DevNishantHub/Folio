@@ -1,5 +1,6 @@
 import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, HardDrive, ShieldCheck } from 'lucide-react';
+import { Logo } from '../components/Logo';
 import { api } from '../services/api';
 
 const ERROR_MESSAGES: Record<string, string> = {
@@ -58,7 +59,10 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
       {/* Outer wrappers carry the safe-area inset so it does not override the padding. */}
       <div className="pt-safe border-b border-border">
         <header className="max-w-6xl w-full mx-auto px-5 sm:px-8 h-16 flex items-center justify-between">
-          <span className="text-lg font-semibold tracking-tight">Folio</span>
+          <span className="inline-flex items-center gap-2.5 text-lg font-semibold tracking-tight">
+            <Logo size={26} />
+            <span>Folio</span>
+          </span>
           <span className="text-sm text-fg-muted">Personal cloud reader</span>
         </header>
       </div>
