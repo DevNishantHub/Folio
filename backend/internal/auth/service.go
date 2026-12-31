@@ -57,14 +57,14 @@ type UserProfile struct {
 
 // GoogleAccount holds decrypted metadata and tokens for internal backend calls only.
 type GoogleAccount struct {
-	ID           string
-	UserID       string
-	GoogleUserID string
-	Email        string
-	AccessToken  string
-	RefreshToken string
-	TokenExpiry  *time.Time
-	RootFolderID string
+	ID             string
+	UserID         string
+	GoogleUserID   string
+	Email          string
+	AccessToken    string
+	RefreshToken   string
+	TokenExpiry    *time.Time
+	RootFolderID   string
 	RootFolderName string
 }
 
@@ -77,6 +77,31 @@ type Service struct {
 
 	refreshMu    sync.Mutex
 	refreshLocks map[string]*sync.Mutex
+
+	tokens sync.Map // userID -> cachedToken
+}
+
+type cachedToken struct {
+	token  string
+	expiry time.Time
+}
+
+func (s *Service) cachedAccessToken(userID string) (string, bool) {
+	v, ok := s.tokens.Load(userID)
+	if !ok {
+		return "", false
+	}
+	c := v.(cachedToken)
+	return c.token, time.Until(c.expiry) > 2*time.Minute
+}
+
+// forgetAccessToken drops the cached token, e.g. after the Google account is reconnected.
+// It takes the refresh lock so an in-flight load cannot re-cache the old token.
+func (s *Service) forgetAccessToken(userID string) {
+	mu := s.userRefreshLock(userID)
+	mu.Lock()
+	defer mu.Unlock()
+	s.tokens.Delete(userID)
 }
 
 // NewService creates a new auth Service.
@@ -308,9 +333,21 @@ func (s *Service) GetGoogleAccount(ctx context.Context, userID string) (*GoogleA
 
 // ValidAccessToken returns a fresh decrypted Google access token, refreshing if near expiry.
 func (s *Service) ValidAccessToken(ctx context.Context, userID string, forceRefresh bool) (string, error) {
+	if !forceRefresh {
+		if token, ok := s.cachedAccessToken(userID); ok {
+			return token, nil
+		}
+	}
+
 	mu := s.userRefreshLock(userID)
 	mu.Lock()
 	defer mu.Unlock()
+
+	if forceRefresh {
+		s.tokens.Delete(userID)
+	} else if token, ok := s.cachedAccessToken(userID); ok {
+		return token, nil
+	}
 
 	ga, err := s.GetGoogleAccount(ctx, userID)
 	if err != nil {
@@ -319,6 +356,7 @@ func (s *Service) ValidAccessToken(ctx context.Context, userID string, forceRefr
 
 	// Still valid with a 2-minute safety margin.
 	if !forceRefresh && ga.AccessToken != "" && ga.TokenExpiry != nil && time.Until(*ga.TokenExpiry) > 2*time.Minute {
+		s.tokens.Store(userID, cachedToken{ga.AccessToken, *ga.TokenExpiry})
 		return ga.AccessToken, nil
 	}
 
@@ -364,6 +402,7 @@ func (s *Service) ValidAccessToken(ctx context.Context, userID string, forceRefr
 		}
 	}
 
+	s.tokens.Store(userID, cachedToken{tok.AccessToken, expiry})
 	return tok.AccessToken, nil
 }
 

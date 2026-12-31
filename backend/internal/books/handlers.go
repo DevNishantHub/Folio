@@ -103,6 +103,13 @@ func (h *Handlers) Get(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, book)
 }
 
+// truncate shortens s to at most max bytes without splitting a rune.
+func truncate(s *string, max int) {
+	if s != nil && len(*s) > max {
+		*s = strings.ToValidUTF8((*s)[:max], "")
+	}
+}
+
 // Update handles PATCH /api/books/:id.
 func (h *Handlers) Update(w http.ResponseWriter, r *http.Request) {
 	sess, _ := auth.FromContext(r.Context())
@@ -116,6 +123,11 @@ func (h *Handlers) Update(w http.ResponseWriter, r *http.Request) {
 	if err := httpx.DecodeJSON(w, r, &in, 32*1024); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
+	}
+	// Auto-extracted PDF metadata is truncated instead of failing the whole update.
+	if in.MarkEdited != nil && !*in.MarkEdited {
+		truncate(in.Title, 500)
+		truncate(in.Author, 300)
 	}
 	if in.Title != nil && len(*in.Title) > 500 {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_title", "Title must be 500 characters or fewer")

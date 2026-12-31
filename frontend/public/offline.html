@@ -21,7 +21,7 @@
         body { background: #111111; color: #FFFFFF; }
         .card { border-color: #333333; }
         p { color: #AAAAAA; }
-        button { background: #FFFFFF; color: #111111; }
+        .retry { background: #FFFFFF; color: #111111; }
       }
       .card {
         max-width: 380px;
@@ -42,9 +42,9 @@
         color: #666666;
         margin: 0 0 24px;
       }
-      button {
-        appearance: none;
-        border: none;
+      .retry {
+        display: inline-block;
+        text-decoration: none;
         background: #111111;
         color: #FFFFFF;
         font-size: 14px;
@@ -58,7 +58,7 @@
     <main class="card">
       <h1>You are offline</h1>
       <p>Folio requires an internet connection to stream your books from Google Drive. Please reconnect and try again.</p>
-      <button onclick="window.location.reload()">Retry</button>
+      <a class="retry" href="">Retry</a>
     </main>
   </body>
 </html>

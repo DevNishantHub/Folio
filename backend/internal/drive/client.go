@@ -130,10 +130,11 @@ func (c *Client) GetFile(ctx context.Context, userID, fileID string) (*File, err
 
 // WalkPDFs recursively discovers PDF files inside rootFolderID and nested subfolders.
 // Depth and folder count are bounded to prevent runaway traversals on huge Drives.
-func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) ([]DiscoveredPDF, error) {
+// truncated is true when a limit stopped the scan, so the result is incomplete.
+func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) (pdfs []DiscoveredPDF, truncated bool, err error) {
 	const (
 		maxDepth   = 8
-		maxFolders = 200
+		maxFolders = 1000
 	)
 	type queueItem struct {
 		folderID string
@@ -143,11 +144,16 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) ([]D
 
 	queue := []queueItem{{folderID: rootFolderID, path: "/", depth: 0}}
 	visited := map[string]struct{}{rootFolderID: {}}
-	var pdfs []DiscoveredPDF
+	processed := 0
 
-	for len(queue) > 0 && len(visited) <= maxFolders {
+	for len(queue) > 0 {
+		if processed >= maxFolders {
+			truncated = true
+			break
+		}
+		processed++
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		cur := queue[0]
 		queue = queue[1:]
@@ -165,12 +171,14 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) ([]D
 				pageToken,
 			)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 
 			for _, item := range items {
 				if item.MimeType == FolderMimeType {
-					if cur.depth < maxDepth {
+					if cur.depth >= maxDepth {
+						truncated = true
+					} else {
 						if _, seen := visited[item.ID]; !seen {
 							visited[item.ID] = struct{}{}
 							childPath := cur.path
@@ -203,7 +211,7 @@ func (c *Client) WalkPDFs(ctx context.Context, userID, rootFolderID string) ([]D
 			pageToken = nextToken
 		}
 	}
-	return pdfs, nil
+	return pdfs, truncated, nil
 }
 
 // OpenMedia streams a PDF file from Google Drive, forwarding Range and conditional headers.
@@ -262,8 +270,8 @@ func (c *Client) listFilesPage(ctx context.Context, userID, q, fields, orderBy, 
 	}
 
 	var payload struct {
-		NextPageToken string          `json:"nextPageToken"`
-		Files         []rawDriveFile  `json:"files"`
+		NextPageToken string         `json:"nextPageToken"`
+		Files         []rawDriveFile `json:"files"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload); err != nil {
 		return nil, "", fmt.Errorf("decode drive files list: %w", err)

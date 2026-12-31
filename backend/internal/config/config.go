@@ -27,6 +27,7 @@ type Config struct {
 	CookieSameSite     http.SameSite
 	CookieDomain       string
 	SessionTTL         time.Duration
+	TrustedProxyHops   int
 	GoogleClientID     string
 	GoogleClientSecret string
 	GoogleRedirectURL  string
@@ -103,7 +104,7 @@ func Load() (*Config, error) {
 		sameSite = http.SameSiteLaxMode
 	}
 
-	ttlHours := envInt("SESSION_TTL_HOURS", 720) // 30 days
+	ttlHours := envInt("SESSION_TTL_HOURS", 168) // 7 days
 	if ttlHours < 1 {
 		ttlHours = 24
 	}
@@ -115,7 +116,13 @@ func Load() (*Config, error) {
 
 	level := parseLogLevel(envOr("LOG_LEVEL", "info"))
 
+	defaultHops := 0
+	if isProd {
+		defaultHops = 1
+	}
+
 	return &Config{
+		TrustedProxyHops:   max(0, envInt("TRUSTED_PROXY_HOPS", defaultHops)),
 		Port:               port,
 		Env:                env,
 		LogLevel:           level,

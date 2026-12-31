@@ -131,7 +131,7 @@ func TestWalkPDFsRecursesNestedFolders(t *testing.T) {
 	defer srv.Close()
 
 	client := NewClient(&mockTokenProvider{token: "ok"}).WithBaseURL(srv.URL)
-	found, err := client.WalkPDFs(context.Background(), "u1", "root-folder")
+	found, _, err := client.WalkPDFs(context.Background(), "u1", "root-folder")
 	if err != nil {
 		t.Fatalf("WalkPDFs: %v", err)
 	}

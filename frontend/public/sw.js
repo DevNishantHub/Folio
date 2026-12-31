@@ -1,8 +1,8 @@
 /* Folio Service Worker — Static assets & offline shell ONLY.
  * Explicitly NEVER caches /api/ responses or PDF book streams.
  */
-const CACHE_NAME = 'folio-static-v1';
-const APP_SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icons/icon.svg'];
+const CACHE_NAME = 'folio-static-v2';
+const APP_SHELL = ['/', '/offline.html', '/manifest.webmanifest', '/icons/icon.svg', '/theme.js'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -51,7 +51,8 @@ self.addEventListener('fetch', (event) => {
   if (
     url.pathname.startsWith('/assets/') ||
     url.pathname.startsWith('/icons/') ||
-    url.pathname === '/manifest.webmanifest'
+    url.pathname === '/manifest.webmanifest' ||
+    url.pathname === '/theme.js'
   ) {
     event.respondWith(
       caches.open(CACHE_NAME).then(async (cache) => {

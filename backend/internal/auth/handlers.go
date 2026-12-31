@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -51,6 +52,24 @@ func NewHandlers(service *Service, logger *slog.Logger) *Handlers {
 	return &Handlers{service: service, logger: logger}
 }
 
+const oauthCookieName = "br_oauth"
+
+var challengePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// setOAuthCookie binds an OAuth attempt to the browser that started it.
+// Lax is required so the cookie is sent on Google's top-level redirect back.
+func (h *Handlers) setOAuthCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     oauthCookieName,
+		Value:    value,
+		Path:     "/api/auth",
+		MaxAge:   maxAge,
+		HttpOnly: true,
+		Secure:   h.service.cfg.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 // StartGoogleOAuth handles GET /api/auth/google.
 func (h *Handlers) StartGoogleOAuth(w http.ResponseWriter, r *http.Request) {
 	if h.service.cfg.GoogleClientID == "" || h.service.cfg.GoogleClientSecret == "" {
@@ -66,6 +85,17 @@ func (h *Handlers) StartGoogleOAuth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	returnTo := httpx.SafeReturnPath(r.URL.Query().Get("returnTo"))
+	challenge := r.URL.Query().Get("challenge")
+	if !challengePattern.MatchString(challenge) {
+		httpx.WriteError(w, http.StatusBadRequest, "invalid_challenge", "Start sign-in from the app")
+		return
+	}
+	browserToken, err := crypto.RandomToken(32)
+	if err != nil {
+		h.logger.Error("generate oauth browser token", "err", err)
+		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to initiate authentication")
+		return
+	}
 	var existingUserID *string
 	if sess, err := h.service.SessionFromRequest(r); err == nil {
 		uid := sess.UserID
@@ -75,9 +105,9 @@ func (h *Handlers) StartGoogleOAuth(w http.ResponseWriter, r *http.Request) {
 	stateHash := crypto.HashToken(state)
 	expiresAt := time.Now().Add(10 * time.Minute)
 	_, err = h.service.pool.Exec(r.Context(), `
-		INSERT INTO oauth_states (state_hash, user_id, return_to, expires_at)
-		VALUES ($1, $2, $3, $4)
-	`, stateHash, existingUserID, returnTo, expiresAt)
+		INSERT INTO oauth_states (state_hash, user_id, return_to, expires_at, browser_hash, challenge)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, stateHash, existingUserID, returnTo, expiresAt, crypto.HashToken(browserToken), challenge)
 	if err != nil {
 		h.logger.Error("store oauth state", "err", err)
 		httpx.WriteError(w, http.StatusInternalServerError, "internal_error", "Failed to initiate authentication")
@@ -86,6 +116,8 @@ func (h *Handlers) StartGoogleOAuth(w http.ResponseWriter, r *http.Request) {
 
 	// Opportunistically clean expired state rows.
 	_, _ = h.service.pool.Exec(r.Context(), `DELETE FROM oauth_states WHERE expires_at < NOW()`)
+
+	h.setOAuthCookie(w, browserToken, 600)
 
 	params := url.Values{}
 	params.Set("client_id", h.service.cfg.GoogleClientID)
@@ -120,19 +152,26 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	browserCookie, err := r.Cookie(oauthCookieName)
+	if err != nil || browserCookie.Value == "" {
+		redirectErr("invalid_state")
+		return
+	}
+
 	// Atomically consume state to prevent replay attacks.
 	var existingUserID *string
-	var returnTo string
-	err := h.service.pool.QueryRow(r.Context(), `
+	var returnTo, challenge string
+	err = h.service.pool.QueryRow(r.Context(), `
 		DELETE FROM oauth_states
-		WHERE state_hash = $1 AND expires_at > NOW()
-		RETURNING user_id, return_to
-	`, crypto.HashToken(state)).Scan(&existingUserID, &returnTo)
+		WHERE state_hash = $1 AND browser_hash = $2 AND expires_at > NOW()
+		RETURNING user_id, return_to, challenge
+	`, crypto.HashToken(state), crypto.HashToken(browserCookie.Value)).Scan(&existingUserID, &returnTo, &challenge)
 	if err != nil {
 		h.logger.Warn("invalid or expired oauth state", "err", err)
 		redirectErr("invalid_state")
 		return
 	}
+	h.setOAuthCookie(w, "", -1)
 
 	tok, err := h.service.exchangeGoogleCode(r.Context(), code)
 	if err != nil {
@@ -165,20 +204,15 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	safeReturn := httpx.SafeReturnPath(returnTo)
 	_, err = h.service.pool.Exec(r.Context(), `
-		INSERT INTO auth_exchange_codes (code_hash, user_id, return_to, expires_at)
-		VALUES ($1, $2, $3, $4)
-	`, crypto.HashToken(rawCode), userID, safeReturn, time.Now().Add(2*time.Minute))
+		INSERT INTO auth_exchange_codes (code_hash, user_id, return_to, expires_at, challenge)
+		VALUES ($1, $2, $3, $4, $5)
+	`, crypto.HashToken(rawCode), userID, safeReturn, time.Now().Add(2*time.Minute), challenge)
 	if err != nil {
 		h.logger.Error("store auth exchange code", "err", err)
 		redirectErr("session_failed")
 		return
 	}
 	_, _ = h.service.pool.Exec(r.Context(), `DELETE FROM auth_exchange_codes WHERE expires_at < NOW()`)
-
-	// Also set the HttpOnly cookie for cookie-friendly / same-site browsers.
-	if rawSession, sess, cErr := h.service.CreateSession(r.Context(), userID); cErr == nil {
-		h.service.SetSessionCookie(w, rawSession, sess.ExpiresAt)
-	}
 
 	callbackURL := frontendBase + "/auth/callback?code=" + url.QueryEscape(rawCode) + "&returnTo=" + url.QueryEscape(safeReturn)
 	http.Redirect(w, r, callbackURL, http.StatusFound)
@@ -189,9 +223,10 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 // and returns a revocable opaque session token for browsers blocking third-party cookies.
 func (h *Handlers) ExchangeCode(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Code string `json:"code"`
+		Code     string `json:"code"`
+		Verifier string `json:"verifier"`
 	}
-	if err := httpx.DecodeJSON(w, r, &req, 4*1024); err != nil || strings.TrimSpace(req.Code) == "" {
+	if err := httpx.DecodeJSON(w, r, &req, 4*1024); err != nil || strings.TrimSpace(req.Code) == "" || req.Verifier == "" {
 		httpx.WriteError(w, http.StatusBadRequest, "invalid_code", "Exchange code is required")
 		return
 	}
@@ -199,9 +234,9 @@ func (h *Handlers) ExchangeCode(w http.ResponseWriter, r *http.Request) {
 	var userID, returnTo string
 	err := h.service.pool.QueryRow(r.Context(), `
 		DELETE FROM auth_exchange_codes
-		WHERE code_hash = $1 AND expires_at > NOW()
+		WHERE code_hash = $1 AND challenge = $2 AND expires_at > NOW()
 		RETURNING user_id, return_to
-	`, crypto.HashToken(strings.TrimSpace(req.Code))).Scan(&userID, &returnTo)
+	`, crypto.HashToken(strings.TrimSpace(req.Code)), crypto.HashToken(req.Verifier)).Scan(&userID, &returnTo)
 	if err != nil {
 		httpx.WriteError(w, http.StatusUnauthorized, "invalid_code", "Sign-in code is invalid or expired")
 		return
@@ -406,5 +441,6 @@ func (s *Service) upsertUserAndGoogleAccount(ctx context.Context, existingUserID
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
+	s.forgetAccessToken(userID)
 	return userID, nil
 }

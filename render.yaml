@@ -33,6 +33,11 @@ services:
         generateValue: true
       # Cross-origin cookie settings required when frontend & backend live on separate *.onrender.com subdomains.
       # If you attach a custom same-site domain later (e.g. app.example.com + api.example.com), set COOKIE_SAMESITE=lax.
+      - key: SESSION_TTL_HOURS
+        value: "168"
+      # Proxies in front of the API. Verify against "forwarded_for" in the request logs.
+      - key: TRUSTED_PROXY_HOPS
+        value: "1"
       - key: COOKIE_SECURE
         value: "true"
       - key: COOKIE_SAMESITE
@@ -74,6 +79,9 @@ services:
       - path: /manifest.webmanifest
         name: Cache-Control
         value: no-cache
+      - path: /*
+        name: Content-Security-Policy
+        value: "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: blob:; connect-src 'self' https: blob: data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     routes:
       - type: rewrite
         source: /*

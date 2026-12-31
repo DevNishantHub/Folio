@@ -50,6 +50,7 @@ export interface SyncResult {
   removed: number;
   totalFound: number;
   syncedAt: string;
+  truncated: boolean;
 }
 
 export interface DriveFolder {

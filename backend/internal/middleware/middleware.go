@@ -133,6 +133,8 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			logger.Info("http_request",
 				"method", r.Method,
 				"path", r.URL.Path,
+				"remote_addr", r.RemoteAddr,
+				"forwarded_for", r.Header.Get("X-Forwarded-For"),
 				"status", sw.status,
 				"bytes", sw.bytes,
 				"duration_ms", time.Since(start).Milliseconds(),
@@ -153,6 +155,8 @@ type RateLimiter struct {
 	buckets map[string]*bucket
 	rate    float64 // tokens per second
 	burst   float64
+
+	trustedHops int // reverse proxies that append to X-Forwarded-For
 }
 
 // NewRateLimiter creates a rate limiter allowing burst requests and refilling at ratePerSec.
@@ -163,6 +167,12 @@ func NewRateLimiter(ratePerSec float64, burst int) *RateLimiter {
 		burst:   float64(burst),
 	}
 	go rl.cleanupLoop()
+	return rl
+}
+
+// TrustProxies sets how many reverse proxies sit in front of the server.
+func (rl *RateLimiter) TrustProxies(hops int) *RateLimiter {
+	rl.trustedHops = hops
 	return rl
 }
 
@@ -213,7 +223,7 @@ func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ip := clientIP(r)
+		ip := clientIP(r, rl.trustedHops)
 		if !rl.Allow(ip) {
 			w.Header().Set("Retry-After", "2")
 			httpx.WriteError(w, http.StatusTooManyRequests, "rate_limited", "Too many requests. Please slow down.")
@@ -227,11 +237,18 @@ func isHealthPath(p string) bool {
 	return p == "/" || p == "/health" || p == "/healthz" || p == "/api/health"
 }
 
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" {
-			return first
+// clientIP counts X-Forwarded-For from the right: entries further left are
+// supplied by the client and can be forged.
+func clientIP(r *http.Request, trustedHops int) string {
+	if trustedHops > 0 {
+		var parts []string
+		for _, v := range r.Header.Values("X-Forwarded-For") {
+			parts = append(parts, strings.Split(v, ",")...)
+		}
+		if len(parts) >= trustedHops {
+			if ip := strings.TrimSpace(parts[len(parts)-trustedHops]); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)

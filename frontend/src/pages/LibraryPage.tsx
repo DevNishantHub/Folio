@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
   FolderOpen,
   LayoutGrid,
@@ -24,6 +24,7 @@ interface LibraryPageProps {
 }
 
 const VIEW_MODE_KEY = 'folio_view_mode';
+const PAGE_SIZE = 100;
 
 function useDebouncedValue(value: string, delayMs: number): string {
   const [debounced, setDebounced] = useState(value);
@@ -81,16 +82,22 @@ export function LibraryPage({ user }: LibraryPageProps) {
     }
   }, [viewMode]);
 
-  const booksQuery = useQuery({
+  const booksQuery = useInfiniteQuery({
     queryKey: ['books', { q: search, sort, collectionId, folder: folderFilter }],
-    queryFn: () =>
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) =>
       api.listBooks({
         q: search || undefined,
         sort,
         collectionId: collectionId || undefined,
         folder: folderFilter || undefined,
-        limit: 200,
+        limit: PAGE_SIZE,
+        offset: pageParam,
       }),
+    getNextPageParam: (last) => {
+      const next = last.offset + last.books.length;
+      return last.books.length > 0 && next < last.total ? next : undefined;
+    },
     enabled: Boolean(user.rootFolderId),
   });
 
@@ -119,7 +126,9 @@ export function LibraryPage({ user }: LibraryPageProps) {
         queryClient.invalidateQueries({ queryKey: ['auth', 'me'] }),
       ]);
       notify(
-        `Synced ${res.totalFound} books (${res.added} added, ${res.updated} updated, ${res.removed} removed).`
+        res.truncated
+          ? `Folder too large to scan fully. Synced ${res.totalFound} books; nothing was removed.`
+          : `Synced ${res.totalFound} books (${res.added} added, ${res.updated} updated, ${res.removed} removed).`
       );
     },
     onError: (err) => {
@@ -127,7 +136,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
     },
   });
 
-  const books = booksQuery.data?.books ?? [];
+  // Offset paging can repeat a book if the order changes between pages.
+  const books = useMemo(() => {
+    const all = booksQuery.data?.pages.flatMap((p) => p.books) ?? [];
+    return [...new Map(all.map((b) => [b.id, b])).values()];
+  }, [booksQuery.data]);
+  const total = booksQuery.data?.pages[0]?.total ?? 0;
   const recentBooks = recentQuery.data?.books ?? [];
   const continueBook = recentBooks.length > 0 ? recentBooks[0] : null;
   const folders = foldersQuery.data?.folders ?? [];
@@ -145,9 +159,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
     return Math.round(cardW * 1.5 + 128);
   }, [viewMode, cols]);
 
-  const rowVirtualizer = useVirtualizer({
+  // Distance from the top of the document to the list, needed for window scrolling.
+  const [scrollMargin, setScrollMargin] = useState(0);
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const top = Math.round(el.getBoundingClientRect().top + window.scrollY);
+    if (top !== scrollMargin) setScrollMargin(top);
+  });
+
+  const rowVirtualizer = useWindowVirtualizer({
     count: rowCount,
-    getScrollElement: () => (typeof document !== 'undefined' ? document.documentElement : null),
+    scrollMargin,
     estimateSize: () => estimateRowHeight,
     overscan: 3,
     enabled: books.length > 48,
@@ -161,6 +184,21 @@ export function LibraryPage({ user }: LibraryPageProps) {
   }, [cols, viewMode, books.length, rowVirtualizer]);
 
   const shouldVirtualize = books.length > 48;
+
+  const { hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage } = booksQuery;
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = loadMoreRef.current;
+    if (!el || !hasNextPage || isFetchingNextPage || isFetchNextPageError) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) void fetchNextPage();
+      },
+      { rootMargin: '800px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, books.length]);
   const hasFilters = Boolean(search || collectionId || folderFilter);
 
   const activeFolderLabel = useMemo(
@@ -421,7 +459,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             )}
 
             <span className="ml-auto text-xs text-fg-muted shrink-0 tabular-nums">
-              {booksQuery.data?.total ?? 0} {(booksQuery.data?.total ?? 0) === 1 ? 'book' : 'books'}
+              {total} {total === 1 ? 'book' : 'books'}
             </span>
           </div>
         )}
@@ -439,7 +477,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               </div>
             ))}
           </div>
-        ) : booksQuery.isError ? (
+        ) : booksQuery.isError && books.length === 0 ? (
           <div className="border border-border py-12 px-4 text-center space-y-3">
             <p className="text-sm text-fg-secondary">Failed to load your library.</p>
             <button type="button" onClick={() => booksQuery.refetch()} className="btn-secondary">
@@ -489,7 +527,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                       top: 0,
                       left: 0,
                       width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
+                      transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`,
                     }}
                   >
                     <BookListRow book={book} onEdit={setEditingBook} />
@@ -508,7 +546,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                     top: 0,
                     left: 0,
                     width: '100%',
-                    transform: `translateY(${virtualRow.start}px)`,
+                    transform: `translateY(${virtualRow.start - rowVirtualizer.options.scrollMargin}px)`,
                     gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
                   }}
                   className="grid gap-x-4 sm:gap-x-5 pb-8"
@@ -531,6 +569,18 @@ export function LibraryPage({ user }: LibraryPageProps) {
             {books.map((book) => (
               <BookListRow key={book.id} book={book} onEdit={setEditingBook} />
             ))}
+          </div>
+        )}
+        {hasNextPage && (
+          <div ref={loadMoreRef} className="py-6 text-center">
+            <button
+              type="button"
+              onClick={() => void fetchNextPage()}
+              disabled={isFetchingNextPage}
+              className="btn-secondary text-xs"
+            >
+              {isFetchingNextPage ? 'Loading...' : 'Load more'}
+            </button>
           </div>
         )}
       </section>

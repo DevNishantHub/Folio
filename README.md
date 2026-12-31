@@ -140,6 +140,19 @@ Run frontend tests and production build:
 cd frontend && npm test && npm run build
 ```
 
+Integration tests (OAuth binding, Drive sync) need PostgreSQL and are skipped without it:
+
+```bash
+cd backend && TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/bookreader_test?sslmode=disable' go test -p 1 ./...
+```
+
+### Deployment notes
+
+- Deploy backend and frontend together: sign-in now sends a browser verifier.
+- `BACKEND_URL`, `VITE_API_BASE_URL` and `GOOGLE_REDIRECT_URL` must use the same backend host, or the sign-in cookie is not returned.
+- Check `TRUSTED_PROXY_HOPS` against the `forwarded_for` field in request logs. A wrong value can make all users share one rate limit.
+- On a shared custom domain, set `COOKIE_SAMESITE=lax` and `VITE_COOKIE_ONLY=true` so no session token is kept in `localStorage`.
+
 What is covered by **mocked/unit tests**:
 - AES-256-GCM encryption/decryption round-trip, nonce uniqueness, tamper rejection, random/hash tokens.
 - Google Drive client (`httptest.Server` mock): HTTP `Range` forwarding and `206 Partial Content` streaming, automatic token refresh on `401`, exponential retry on `503`, recursive nested subfolder PDF discovery.

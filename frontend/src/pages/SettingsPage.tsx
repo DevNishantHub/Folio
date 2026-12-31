@@ -141,9 +141,9 @@ export function SettingsPage({
             <RefreshCw className={`w-4 h-4 ${syncMutation.isPending ? 'animate-spin' : ''}`} strokeWidth={1.75} />
             {syncMutation.isPending ? 'Syncing...' : 'Sync Library'}
           </button>
-          <a href={api.googleAuthUrl('/settings')} className="btn-secondary">
+          <button type="button" onClick={() => void api.startGoogleLogin('/settings')} className="btn-secondary">
             Reconnect Google
-          </a>
+          </button>
         </div>
       </section>
 

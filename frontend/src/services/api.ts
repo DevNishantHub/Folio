@@ -11,14 +11,22 @@ import type {
   SyncResult,
   UserProfile,
 } from '../types';
+import { clearVerifier, createChallenge, readVerifier } from '../lib/pkce';
 
 const RAW_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
 export const API_BASE = RAW_BASE.replace(/\/+$/, '');
 
 const SESSION_TOKEN_KEY = 'folio_session_token';
+// Set VITE_COOKIE_ONLY=true when frontend and API share a site: the session then
+// lives only in the HttpOnly cookie and no script-readable token is kept.
+const COOKIE_ONLY = import.meta.env.VITE_COOKIE_ONLY === 'true';
 let csrfToken = '';
 let sessionToken = (() => {
   try {
+    if (COOKIE_ONLY) {
+      localStorage.removeItem(SESSION_TOKEN_KEY);
+      return '';
+    }
     return localStorage.getItem(SESSION_TOKEN_KEY) ?? '';
   } catch {
     return '';
@@ -34,6 +42,7 @@ export function getSessionToken(): string {
 }
 
 export function setSessionToken(token: string) {
+  if (COOKIE_ONLY) return;
   sessionToken = token;
   try {
     if (token) {
@@ -123,9 +132,10 @@ export const api = {
       '/api/auth/exchange',
       {
         method: 'POST',
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code, verifier: readVerifier() }),
       }
     );
+    clearVerifier();
     if (res.token) setSessionToken(res.token);
     if (res.user?.csrfToken) setCSRFToken(res.user.csrfToken);
     return res;
@@ -138,8 +148,10 @@ export const api = {
       setCSRFToken('');
     }
   },
-  googleAuthUrl: (returnTo = '/'): string => {
-    return apiUrl(`/api/auth/google?returnTo=${encodeURIComponent(returnTo)}`);
+  startGoogleLogin: async (returnTo = '/'): Promise<void> => {
+    const challenge = await createChallenge();
+    const qs = new URLSearchParams({ returnTo, challenge });
+    window.location.assign(apiUrl(`/api/auth/google?${qs}`));
   },
 
   // Google Drive

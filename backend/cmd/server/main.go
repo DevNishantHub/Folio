@@ -67,11 +67,10 @@ func main() {
 	bookmarkHandlers := bookmarks.NewHandlers(pool, logger)
 	collectionHandlers := collections.NewHandlers(pool, logger)
 
-	limiter := middleware.NewRateLimiter(15, 60)
+	limiter := middleware.NewRateLimiter(15, 60).TrustProxies(cfg.TrustedProxyHops)
 
 	r := chi.NewRouter()
 	r.Use(chimw.RequestID)
-	r.Use(chimw.RealIP)
 	r.Use(chimw.Recoverer)
 	r.Use(middleware.SecurityHeaders)
 	r.Use(middleware.CORS(cfg.AllowedOrigins))

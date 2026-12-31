@@ -69,6 +69,8 @@ type SyncResult struct {
 	Removed    int       `json:"removed"`
 	TotalFound int       `json:"totalFound"`
 	SyncedAt   time.Time `json:"syncedAt"`
+	// Truncated means the scan hit a limit, so no books were removed.
+	Truncated bool `json:"truncated"`
 }
 
 // UpdateInput represents editable book metadata fields.
@@ -138,16 +140,16 @@ func (s *Service) List(ctx context.Context, userID string, p ListParams) (*ListR
 		return nil, fmt.Errorf("count books: %w", err)
 	}
 
-	orderBy := "b.added_at DESC"
+	orderBy := "b.added_at DESC, b.id"
 	switch strings.ToLower(p.Sort) {
 	case "title":
-		orderBy = "lower(b.title) ASC, b.added_at DESC"
+		orderBy = "lower(b.title) ASC, b.added_at DESC, b.id"
 	case "author":
-		orderBy = "NULLIF(lower(b.author), '') ASC NULLS LAST, lower(b.title) ASC"
+		orderBy = "NULLIF(lower(b.author), '') ASC NULLS LAST, lower(b.title) ASC, b.id"
 	case "recent":
-		orderBy = "rp.last_opened_at DESC NULLS LAST, b.added_at DESC"
+		orderBy = "rp.last_opened_at DESC NULLS LAST, b.added_at DESC, b.id"
 	case "added":
-		orderBy = "b.added_at DESC"
+		orderBy = "b.added_at DESC, b.id"
 	}
 
 	args = append(args, p.Limit, p.Offset)
@@ -358,14 +360,14 @@ func (s *Service) Update(ctx context.Context, userID, bookID string, in UpdateIn
 		markEdited = *in.MarkEdited
 	}
 
-	var existingTitle, existingAuthor, existingSubject, existingDesc string
+	var existingTitle, existingAuthor, existingSubject, existingDesc, filename string
 	var existingPages int
 	var alreadyEdited bool
 	err := s.pool.QueryRow(ctx, `
-		SELECT title, author, subject, description, page_count, metadata_edited
+		SELECT title, author, subject, description, page_count, metadata_edited, original_filename
 		FROM books
 		WHERE id = $1 AND user_id = $2 AND is_deleted = FALSE
-	`, bookID, userID).Scan(&existingTitle, &existingAuthor, &existingSubject, &existingDesc, &existingPages, &alreadyEdited)
+	`, bookID, userID).Scan(&existingTitle, &existingAuthor, &existingSubject, &existingDesc, &existingPages, &alreadyEdited, &filename)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -402,7 +404,8 @@ func (s *Service) Update(ctx context.Context, userID, bookID string, in UpdateIn
 	} else {
 		// Automatic PDF.js metadata enrichment never overwrites manual user edits.
 		if !alreadyEdited {
-			if in.Title != nil && strings.TrimSpace(*in.Title) != "" && existingTitle == "" {
+			if in.Title != nil && usablePDFTitle(*in.Title) &&
+				(existingTitle == "" || existingTitle == TitleFromFilename(filename)) {
 				title = strings.TrimSpace(*in.Title)
 			}
 			if in.Author != nil && strings.TrimSpace(*in.Author) != "" && existingAuthor == "" {
@@ -459,7 +462,7 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 		return nil, ErrFolderNotSelected
 	}
 
-	pdfs, err := s.drive.WalkPDFs(ctx, userID, ga.RootFolderID)
+	pdfs, truncated, err := s.drive.WalkPDFs(ctx, userID, ga.RootFolderID)
 	if err != nil {
 		return nil, err
 	}
@@ -474,20 +477,20 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 	result := &SyncResult{
 		TotalFound: len(pdfs),
 		SyncedAt:   time.Now().UTC(),
+		Truncated:  truncated,
 	}
 
 	for _, item := range pdfs {
 		seen = append(seen, item.File.ID)
 		cleanTitle := TitleFromFilename(item.File.Name)
 
-		var existingID string
-		var isDeleted bool
-		var metadataEdited bool
+		var existingID, oldTitle, oldFilename string
+		var isDeleted, metadataEdited bool
 		err := tx.QueryRow(ctx, `
-			SELECT id, is_deleted, metadata_edited
+			SELECT id, is_deleted, metadata_edited, title, original_filename
 			FROM books
 			WHERE user_id = $1 AND drive_file_id = $2
-		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited)
+		`, userID, item.File.ID).Scan(&existingID, &isDeleted, &metadataEdited, &oldTitle, &oldFilename)
 
 		if errors.Is(err, pgx.ErrNoRows) {
 			_, err = tx.Exec(ctx, `
@@ -508,29 +511,21 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 			return nil, fmt.Errorf("lookup book %s: %w", item.File.ID, err)
 		}
 
-		// Update metadata from Drive without clobbering manually edited titles.
-		titleUpdate := cleanTitle
-		if metadataEdited {
-			_, err = tx.Exec(ctx, `
-				UPDATE books
-				SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
-				    file_size = $4, md5_checksum = $5, drive_thumbnail_link = $6,
-				    drive_modified_at = $7, is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
-				WHERE id = $8
-			`, item.FolderID, item.FolderPath, item.File.Name,
-				item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
-				item.File.ModifiedTime, existingID)
-		} else {
-			_, err = tx.Exec(ctx, `
-				UPDATE books
-				SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
-				    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
-				    drive_modified_at = $8, is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
-				WHERE id = $9
-			`, item.FolderID, item.FolderPath, item.File.Name, titleUpdate,
-				item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
-				item.File.ModifiedTime, existingID)
+		// Follow a Drive rename only while the title still comes from the old filename.
+		// Manual edits and titles extracted from the PDF are kept.
+		title := oldTitle
+		if !metadataEdited && oldTitle == TitleFromFilename(oldFilename) {
+			title = cleanTitle
 		}
+		_, err = tx.Exec(ctx, `
+			UPDATE books
+			SET drive_folder_id = $1, folder_path = $2, original_filename = $3,
+			    title = $4, file_size = $5, md5_checksum = $6, drive_thumbnail_link = $7,
+			    drive_modified_at = $8, is_deleted = FALSE, deleted_at = NULL, updated_at = NOW()
+			WHERE id = $9
+		`, item.FolderID, item.FolderPath, item.File.Name, title,
+			item.File.Size, item.File.MD5Checksum, item.File.ThumbnailLink,
+			item.File.ModifiedTime, existingID)
 		if err != nil {
 			return nil, fmt.Errorf("update book %s: %w", existingID, err)
 		}
@@ -543,7 +538,9 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 
 	// Mark books no longer present in the synced folder as soft-deleted
 	// so reading progress and bookmarks are preserved if the file returns.
-	if len(seen) == 0 {
+	if truncated {
+		// Unseen books may simply not have been scanned.
+	} else if len(seen) == 0 {
 		tag, err := tx.Exec(ctx, `
 			UPDATE books
 			SET is_deleted = TRUE, deleted_at = NOW(), updated_at = NOW()
@@ -571,6 +568,20 @@ func (s *Service) Sync(ctx context.Context, userID string) (*SyncResult, error) 
 
 	_ = s.auth.MarkSynced(ctx, userID)
 	return result, nil
+}
+
+// usablePDFTitle rejects placeholder titles that authoring tools often embed.
+func usablePDFTitle(t string) bool {
+	l := strings.ToLower(strings.TrimSpace(t))
+	if l == "" || l == "untitled" || strings.HasPrefix(l, "microsoft word - ") {
+		return false
+	}
+	for _, ext := range []string{".pdf", ".doc", ".docx", ".indd", ".tex", ".dvi"} {
+		if strings.HasSuffix(l, ext) {
+			return false
+		}
+	}
+	return true
 }
 
 // TitleFromFilename converts a raw PDF filename into a clean readable book title.

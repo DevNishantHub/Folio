@@ -44,9 +44,13 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
         )}
 
         <div className="mt-8">
-          <a href={api.googleAuthUrl('/')} className="btn-primary w-full sm:w-auto px-6 py-3 text-sm">
+          <button
+            type="button"
+            onClick={() => void api.startGoogleLogin('/')}
+            className="btn-primary w-full sm:w-auto px-6 py-3 text-sm"
+          >
             Continue with Google
-          </a>
+          </button>
           <p className="mt-3 text-xs text-fg-muted">
             Requests read-only access to Google Drive so your books are never modified or deleted.
           </p>
