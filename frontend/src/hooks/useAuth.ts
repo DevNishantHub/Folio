@@ -16,8 +16,10 @@ export function useAuth() {
 
   const logout = async () => {
     await api.logout();
-    queryClient.clear();
+    // Keep the auth query itself: clear() would detach its observer, so the app
+    // would never see the signed-out state and would stay on the current page.
     queryClient.setQueryData(['auth', 'me'], null);
+    queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
   };
 
   const authCheckFailed =
