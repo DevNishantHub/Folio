@@ -12,6 +12,38 @@ const ERROR_MESSAGES: Record<string, string> = {
   session_failed: 'Could not create your session. Please try again.',
 };
 
+const FEATURES = [
+  { icon: HardDrive, title: 'Streamed from Drive', text: 'Pages load as you read. Your PDFs are never stored on the server.' },
+  { icon: BookOpen, title: 'Read your way', text: 'Single page, two pages or continuous scroll, with bookmarks and notes.' },
+  { icon: ShieldCheck, title: 'Private and encrypted', text: 'Your Google tokens are encrypted and never reach the browser.' },
+];
+
+/** Decorative open book: shows what reading looks like without a screenshot. */
+function BookPreview() {
+  const page = (widths: string[], number: number) => (
+    <div className="flex-1 flex flex-col gap-2.5 px-6 py-7">
+      {widths.map((w, i) => (
+        <span key={i} className={`h-1.5 rounded-full ${i === 0 && number === 24 ? 'bg-fg' : 'bg-border'} ${w}`} />
+      ))}
+      <span className="mt-auto self-center text-[11px] text-fg-muted tabular-nums">{number}</span>
+    </div>
+  );
+  return (
+    <div className="hidden lg:block" aria-hidden="true">
+      <div className="relative flex aspect-[4/3] bg-surface border border-border">
+        {page(['w-1/2 mb-3', 'w-full', 'w-11/12', 'w-full', 'w-10/12', 'w-full', 'w-7/12', 'w-full mt-3', 'w-11/12', 'w-9/12'], 24)}
+        <div className="w-px bg-border" />
+        {page(['w-full', 'w-10/12', 'w-full', 'w-11/12', 'w-6/12', 'w-full mt-3', 'w-full', 'w-9/12', 'w-11/12', 'w-8/12'], 25)}
+        {/* Ribbon bookmark */}
+        <span className="absolute -top-px right-8 h-14 w-4 bg-fg [clip-path:polygon(0_0,100%_0,100%_100%,50%_82%,0_100%)]" />
+      </div>
+      <div className="mt-6 h-[2px] bg-surface-muted">
+        <div className="h-full w-2/5 bg-fg" />
+      </div>
+    </div>
+  );
+}
+
 export function LoginPage({ authError = null }: { authError?: string | null }) {
   const [params] = useSearchParams();
   const errCode = params.get('error');
@@ -22,62 +54,64 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
       : null;
 
   return (
-    <div className="min-h-[100dvh] bg-bg text-fg flex flex-col justify-between px-5 py-8 sm:px-8 pt-safe pb-safe">
-      <header className="max-w-3xl w-full mx-auto flex items-center justify-between">
-        <span className="text-base font-semibold tracking-tight">Folio</span>
-        <span className="text-xs text-fg-muted uppercase tracking-widest">Personal Cloud Reader</span>
-      </header>
+    <div className="min-h-[100dvh] bg-bg text-fg flex flex-col">
+      {/* Outer wrappers carry the safe-area inset so it does not override the padding. */}
+      <div className="pt-safe border-b border-border">
+        <header className="max-w-6xl w-full mx-auto px-5 sm:px-8 h-16 flex items-center justify-between">
+          <span className="text-lg font-semibold tracking-tight">Folio</span>
+          <span className="text-sm text-fg-muted">Personal cloud reader</span>
+        </header>
+      </div>
 
-      <main className="max-w-xl w-full mx-auto my-auto py-12">
-        <h1 className="text-3xl sm:text-4xl font-semibold tracking-tight leading-[1.15] text-fg">
-          Your PDF library, read like a book.
-        </h1>
-        <p className="mt-4 text-sm sm:text-base text-fg-secondary leading-relaxed">
-          Connect your Google Drive folder to browse, stream, annotate, and resume your books across
-          every device — with no ads, no clutter, and no color distractions.
-        </p>
+      <main className="flex-1 max-w-6xl w-full mx-auto px-5 sm:px-8 py-12 flex flex-col justify-center gap-16">
+        <div className="grid lg:grid-cols-[1.1fr_1fr] gap-16 items-center">
+          <div>
+            <h1 className="text-4xl sm:text-5xl lg:text-6xl font-semibold tracking-tight leading-[1.08] text-balance">
+              Your PDF library, read like a book.
+            </h1>
+            <p className="mt-6 max-w-lg text-base sm:text-lg text-fg-secondary leading-relaxed">
+              Connect a Google Drive folder, then pick up where you left off on any device.
+            </p>
 
-        {errMessage && (
-          <div className="mt-6 border border-border-strong bg-surface px-4 py-3 text-sm text-fg">
-            {errMessage}
+            {errMessage && (
+              <div role="alert" className="mt-6 max-w-lg border border-border-strong bg-surface px-4 py-3 text-sm">
+                {errMessage}
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => void api.startGoogleLogin('/')}
+              className="btn-primary mt-8 w-full sm:w-auto px-8 py-3.5 text-base"
+            >
+              Continue with Google
+            </button>
+            <p className="mt-3 text-sm text-fg-muted">
+              Read-only access. Your files are never changed or deleted.
+            </p>
           </div>
-        )}
 
-        <div className="mt-8">
-          <button
-            type="button"
-            onClick={() => void api.startGoogleLogin('/')}
-            className="btn-primary w-full sm:w-auto px-6 py-3 text-sm"
-          >
-            Continue with Google
-          </button>
-          <p className="mt-3 text-xs text-fg-muted">
-            Requests read-only access to Google Drive so your books are never modified or deleted.
-          </p>
+          <BookPreview />
         </div>
 
-        <div className="mt-12 pt-8 border-t border-border grid grid-cols-1 sm:grid-cols-3 gap-6 text-xs text-fg-secondary">
-          <div className="space-y-1.5">
-            <HardDrive className="w-4 h-4 text-fg" strokeWidth={1.6} />
-            <div className="font-medium text-fg">Streamed from Drive</div>
-            <p className="leading-relaxed">HTTP Range requests load pages on demand without storing PDFs on the server.</p>
-          </div>
-          <div className="space-y-1.5">
-            <BookOpen className="w-4 h-4 text-fg" strokeWidth={1.6} />
-            <div className="font-medium text-fg">Distraction-free</div>
-            <p className="leading-relaxed">Single, two-page, and continuous layouts with synced progress, bookmarks, and notes.</p>
-          </div>
-          <div className="space-y-1.5">
-            <ShieldCheck className="w-4 h-4 text-fg" strokeWidth={1.6} />
-            <div className="font-medium text-fg">Private & Encrypted</div>
-            <p className="leading-relaxed">OAuth tokens are encrypted at rest and never exposed to the browser.</p>
-          </div>
-        </div>
+        <ul className="grid sm:grid-cols-3 gap-8 border-t border-border pt-10">
+          {FEATURES.map(({ icon: Icon, title, text }) => (
+            <li key={title} className="flex gap-4">
+              <Icon className="w-5 h-5 shrink-0 mt-0.5" strokeWidth={1.6} />
+              <div>
+                <h2 className="text-sm font-medium">{title}</h2>
+                <p className="mt-1 text-sm text-fg-secondary leading-relaxed">{text}</p>
+              </div>
+            </li>
+          ))}
+        </ul>
       </main>
 
-      <footer className="max-w-3xl w-full mx-auto text-xs text-fg-muted">
-        Self-hosted · Monochrome Edition
-      </footer>
+      <div className="pb-safe">
+        <footer className="max-w-6xl w-full mx-auto px-5 sm:px-8 py-5 text-xs text-fg-muted">
+          Self-hosted, monochrome edition
+        </footer>
+      </div>
     </div>
   );
 }
