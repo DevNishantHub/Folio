@@ -1,4 +1,4 @@
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { BookOpen, HardDrive, ShieldCheck } from 'lucide-react';
 import { api } from '../services/api';
 
@@ -108,11 +108,18 @@ export function LoginPage({ authError = null }: { authError?: string | null }) {
       </main>
 
       <div className="pb-safe">
-        <footer className="max-w-6xl w-full mx-auto px-5 sm:px-8 py-5 text-xs text-fg-muted">
-          Self-hosted, monochrome edition
+        <footer className="max-w-6xl w-full mx-auto px-5 sm:px-8 py-5 flex flex-wrap items-center justify-between gap-3 text-xs text-fg-muted">
+          <span>Self-hosted, monochrome edition</span>
+          <div className="flex items-center gap-5">
+            <Link to="/privacy" className="hover:text-fg underline underline-offset-2">
+              Privacy Policy
+            </Link>
+            <Link to="/terms" className="hover:text-fg underline underline-offset-2">
+              Terms of Service
+            </Link>
+          </div>
         </footer>
       </div>
-      <a href="/privacy" className="text-xs underline text-fg-muted">Privacy</a>
     </div>
   );
 }

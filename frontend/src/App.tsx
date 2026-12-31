@@ -13,6 +13,7 @@ import { CollectionsPage } from './pages/CollectionsPage';
 import { StatsPage } from './pages/StatsPage';
 import { OfflinePage } from './pages/OfflinePage';
 import { PrivacyPage } from './pages/PrivacyPage';
+import { TermsPage } from './pages/TermsPage';
 import { SettingsPage } from './pages/SettingsPage';
 
 // Code-split PDF.js reader so it never bloats the initial library bundle.
@@ -120,6 +121,7 @@ export function App() {
             }
           />
           <Route path="/privacy" element={<PrivacyPage />} />
+          <Route path="/terms" element={<TermsPage />} />
           {[
             ['/stats', <StatsPage />] as const,
             ['/offline', <OfflinePage />] as const,
