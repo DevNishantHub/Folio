@@ -16,6 +16,7 @@ import { DriveFolderModal } from '../components/DriveFolderModal';
 import { useToast } from '../components/Toast';
 import { BookGridCard, BookListRow } from '../library/BookCard';
 import { BookEditModal } from '../library/BookEditModal';
+import { UploadButton } from '../library/UploadButton';
 import { formatRelativeTime } from '../lib/format';
 import type { Book, SortOption, UserProfile, ViewMode } from '../types';
 
@@ -255,6 +256,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             <span className="hidden sm:inline">Change Folder</span>
             <span className="sm:hidden">Folder</span>
           </button>
+          <UploadButton />
           <button
             type="button"
             onClick={() => syncMutation.mutate()}

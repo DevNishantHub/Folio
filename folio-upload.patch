@@ -1,0 +1,408 @@
+diff --git a/README.md b/README.md
+index f5554fc..710f069 100644
+--- a/README.md
++++ b/README.md
+@@ -15,7 +15,7 @@ A fast, mobile-first, strictly monochrome web-based PDF book reader backed by **
+ - **Installable PWA**: Web app manifest, monochrome icons, offline fallback page, and static-asset service worker (explicitly never caches `/api/*` or PDF byte streams).
+ - **Security**:
+   - OAuth 2.0 with database-backed CSRF `state` validation (single-use atomic delete).
+-  - Read-only Drive scope (`https://www.googleapis.com/auth/drive.readonly`).
++  - Read-only Drive scope (`https://www.googleapis.com/auth/drive.readonly`), plus `drive.file` for uploads.
+   - Access and refresh tokens encrypted at rest with **AES-256-GCM**.
+   - Opaque server-side sessions (SHA-256 hashed in PostgreSQL) with `HttpOnly`, `Secure`, configurable `SameSite` cookies.
+   - `X-CSRF-Token` header enforcement and `Origin` allowlisting on state-changing routes.
+@@ -59,7 +59,7 @@ Booksgravity/
+ ### Important Architectural Decisions
+ 
+ 1. **Why `drive.readonly` instead of `drive.file`?**
+-   `drive.file` only grants access to files created or explicitly picked via the Google Picker API. Because this app lets users select an existing Google Drive folder and automatically synchronize PDFs uploaded directly to Drive, `drive.readonly` is the narrowest scope that fulfills the workflow while guaranteeing the backend can never modify or delete user books.
++   `drive.file` only grants access to files created or explicitly picked via the Google Picker API. Because this app lets users select an existing Google Drive folder and automatically synchronize PDFs uploaded directly to Drive, `drive.readonly` is the narrowest scope that fulfills the workflow while while `drive.file` adds uploads. The backend cannot modify or delete books it did not upload.
+ 2. **Why store compact cover thumbnails in PostgreSQL `BYTEA`?**
+    Render's filesystem is ephemeral, and PDF binaries are never stored. Storing only the generated first-page JPEG thumbnail (capped at 250 KiB) eliminates repeated Drive thumbnail fetches and avoids needing an extra object storage bucket.
+ 3. **Why server-side opaque sessions instead of JWTs?**
+diff --git a/backend/cmd/server/main.go b/backend/cmd/server/main.go
+index 8f1865c..891b3b3 100644
+--- a/backend/cmd/server/main.go
++++ b/backend/cmd/server/main.go
+@@ -131,6 +131,7 @@ func main() {
+ 		pr.Get("/api/books/recent", booksHandlers.Recent)
+ 		pr.Post("/api/books/sync", booksHandlers.Sync)
+ 		pr.Get("/api/books/sync", booksHandlers.SyncStatus)
++		pr.Post("/api/books/upload", booksHandlers.Upload)
+ 		pr.Get("/api/books/{id}", booksHandlers.Get)
+ 		pr.Patch("/api/books/{id}", booksHandlers.Update)
+ 		pr.Get("/api/books/{id}/content", booksHandlers.StreamContent)
+diff --git a/backend/internal/auth/service.go b/backend/internal/auth/service.go
+index fc7ea80..d868fe7 100644
+--- a/backend/internal/auth/service.go
++++ b/backend/internal/auth/service.go
+@@ -19,7 +19,7 @@ import (
+ 
+ const (
+ 	SessionCookieName = "br_session"
+-	OAuthScope        = "openid email profile https://www.googleapis.com/auth/drive.readonly"
++	OAuthScope        = "openid email profile https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
+ )
+ 
+ var (
+@@ -440,3 +440,14 @@ func (s *Service) userRefreshLock(userID string) *sync.Mutex {
+ 	}
+ 	return mu
+ }
++
++// DriveWriteScope lets Folio create files. It never covers editing existing ones.
++const DriveWriteScope = "https://www.googleapis.com/auth/drive.file"
++
++// CanUpload reports whether the user granted DriveWriteScope.
++func (s *Service) CanUpload(ctx context.Context, userID string) (bool, error) {
++	var ok bool
++	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM google_accounts
++		WHERE user_id = $1 AND $2 = ANY(string_to_array(scopes, ' ')))`, userID, DriveWriteScope).Scan(&ok)
++	return ok, err
++}
+diff --git a/backend/internal/books/upload.go b/backend/internal/books/upload.go
+new file mode 100644
+index 0000000..05c62d6
+--- /dev/null
++++ b/backend/internal/books/upload.go
+@@ -0,0 +1,87 @@
++package books
++
++import (
++	"bufio"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"path"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/drive"
++	"github.com/booksgravity/bookreader/backend/internal/httpx"
++)
++
++const maxUploadBytes = 100 << 20
++
++var errNoWriteScope = errors.New("drive write access not granted")
++
++// Upload stores a PDF in the user's library folder and adds it to the library.
++func (s *Service) Upload(ctx context.Context, userID, name string, size int64, body io.Reader) error {
++	ga, err := s.auth.GetGoogleAccount(ctx, userID)
++	if err != nil {
++		return err
++	}
++	if ga.RootFolderID == "" {
++		return ErrFolderNotSelected
++	}
++	if ok, err := s.auth.CanUpload(ctx, userID); err != nil {
++		return err
++	} else if !ok {
++		return errNoWriteScope
++	}
++	file, err := s.drive.UploadPDF(ctx, userID, ga.RootFolderID, name, size, body)
++	if err != nil {
++		return err
++	}
++	tx, err := s.pool.Begin(ctx)
++	if err != nil {
++		return err
++	}
++	defer func() { _ = tx.Rollback(ctx) }()
++	item := drive.DiscoveredPDF{File: *file, FolderID: ga.RootFolderID, FolderPath: "/"}
++	if err := upsertBook(ctx, tx, userID, item, &SyncResult{}); err != nil {
++		return err
++	}
++	return tx.Commit(ctx)
++}
++
++// Upload handles POST /api/books/upload?name=file.pdf with the PDF as the body.
++func (h *Handlers) Upload(w http.ResponseWriter, r *http.Request) {
++	sess, _ := auth.FromContext(r.Context())
++	name := strings.TrimSpace(path.Base(r.URL.Query().Get("name")))
++	if len(name) > 255 || !utf8.ValidString(name) || !strings.EqualFold(path.Ext(name), ".pdf") {
++		httpx.WriteError(w, http.StatusBadRequest, "invalid_name", "Choose a file ending in .pdf")
++		return
++	}
++	if r.ContentLength > maxUploadBytes {
++		httpx.WriteError(w, http.StatusRequestEntityTooLarge, "too_large", "PDF must be 100 MB or smaller")
++		return
++	}
++	body := bufio.NewReader(http.MaxBytesReader(w, r.Body, maxUploadBytes))
++	if head, _ := body.Peek(5); r.ContentLength <= 0 || string(head) != "%PDF-" {
++		httpx.WriteError(w, http.StatusBadRequest, "not_pdf", "That file is not a PDF")
++		return
++	}
++
++	err := h.service.Upload(r.Context(), sess.UserID, name, r.ContentLength, body)
++	switch {
++	case err == nil:
++		httpx.WriteJSON(w, http.StatusCreated, map[string]bool{"ok": true})
++	case errors.Is(err, errNoWriteScope):
++		httpx.WriteError(w, http.StatusForbidden, "drive_write_required", "Allow uploads by reconnecting Google Drive")
++	case errors.Is(err, ErrFolderNotSelected):
++		httpx.WriteError(w, http.StatusBadRequest, "folder_not_selected", "Select a library folder first")
++	case errors.Is(err, auth.ErrReauthRequired), errors.Is(err, auth.ErrNoGoogleAccount):
++		httpx.WriteError(w, http.StatusUnauthorized, "drive_reauth_required", "Please reconnect your Google account")
++	case errors.Is(err, drive.ErrForbidden):
++		h.logger.Warn("upload refused", "err", err)
++		httpx.WriteError(w, http.StatusForbidden, "upload_refused", "Google Drive refused the upload. Check you can edit this folder.")
++	default:
++		h.logger.Error("upload book", "err", err)
++		httpx.WriteError(w, http.StatusBadGateway, "upload_failed", "Upload failed. Sync to check whether the file arrived.")
++	}
++}
+diff --git a/backend/internal/books/upload_test.go b/backend/internal/books/upload_test.go
+new file mode 100644
+index 0000000..a1a366c
+--- /dev/null
++++ b/backend/internal/books/upload_test.go
+@@ -0,0 +1,65 @@
++package books
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/booksgravity/bookreader/backend/internal/auth"
++	"github.com/booksgravity/bookreader/backend/internal/config"
++	"github.com/booksgravity/bookreader/backend/internal/crypto"
++	"github.com/booksgravity/bookreader/backend/internal/database"
++	"github.com/booksgravity/bookreader/backend/internal/drive"
++)
++
++func TestUpload(t *testing.T) {
++	pool := database.TestPool(t)
++	ctx := context.Background()
++	var sent []byte
++	var srv *httptest.Server
++	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodPost {
++			w.Header().Set("Location", srv.URL+"/session")
++			return
++		}
++		sent, _ = io.ReadAll(r.Body)
++		_, _ = w.Write([]byte(`{"id":"new","name":"My Book.pdf","mimeType":"application/pdf"}`))
++	}))
++	defer srv.Close()
++
++	cipher, _ := crypto.NewTokenCipher(bytes.Repeat([]byte{1}, 32))
++	authSvc := auth.NewService(pool, &config.Config{}, cipher)
++	token, _ := cipher.Encrypt("tok")
++	unique, _ := crypto.RandomToken(12)
++	var userID string
++	if err := pool.QueryRow(ctx, `INSERT INTO users (email) VALUES ($1) RETURNING id`, unique).Scan(&userID); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := pool.Exec(ctx, `INSERT INTO google_accounts
++		(user_id, google_user_id, email, encrypted_access_token, token_expiry, root_folder_id, scopes)
++		VALUES ($1, $2, 'e', $3, NOW() + INTERVAL '1 hour', 'lib', 'openid')`, userID, unique, token); err != nil {
++		t.Fatal(err)
++	}
++	svc := NewService(pool, authSvc, drive.NewClient(authSvc).WithBaseURL(srv.URL))
++	upload := func() error {
++		return svc.Upload(ctx, userID, "My Book.pdf", 8, bytes.NewReader([]byte("%PDF-1.4")))
++	}
++
++	if err := upload(); !errors.Is(err, errNoWriteScope) {
++		t.Fatalf("want scope error, got %v", err)
++	}
++	if _, err := pool.Exec(ctx, `UPDATE google_accounts SET scopes = $2 WHERE user_id = $1`, userID, auth.OAuthScope); err != nil {
++		t.Fatal(err)
++	}
++	if err := upload(); err != nil {
++		t.Fatal(err)
++	}
++	var n int
++	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM books WHERE user_id = $1 AND drive_file_id = 'new'`, userID).Scan(&n); err != nil || n != 1 || string(sent) != "%PDF-1.4" {
++		t.Fatalf("books=%d sent=%q err=%v", n, sent, err)
++	}
++}
+diff --git a/backend/internal/drive/upload.go b/backend/internal/drive/upload.go
+new file mode 100644
+index 0000000..f205cc0
+--- /dev/null
++++ b/backend/internal/drive/upload.go
+@@ -0,0 +1,66 @@
++package drive
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"strings"
++)
++
++// ErrForbidden means Drive refused the write.
++var ErrForbidden = errors.New("drive refused the upload")
++
++// UploadPDF creates a PDF in folderID, streaming body to Drive. It is not
++// retried, since the body can only be read once.
++func (c *Client) UploadPDF(ctx context.Context, userID, folderID, name string, size int64, body io.Reader) (*File, error) {
++	token, err := c.tokenProvider.ValidAccessToken(ctx, userID, false)
++	if err != nil {
++		return nil, err
++	}
++	send := func(client *http.Client, method, url, contentType string, length int64, r io.Reader) (*http.Response, error) {
++		req, err := http.NewRequestWithContext(ctx, method, url, r)
++		if err != nil {
++			return nil, err
++		}
++		req.ContentLength = length
++		req.Header.Set("Authorization", "Bearer "+token)
++		req.Header.Set("Content-Type", contentType)
++		resp, err := client.Do(req)
++		if err != nil {
++			return nil, err
++		}
++		if resp.StatusCode != http.StatusOK {
++			defer resp.Body.Close()
++			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
++				return nil, errors.Join(ErrForbidden, readAPIError(resp))
++			}
++			return nil, readAPIError(resp)
++		}
++		return resp, nil
++	}
++
++	meta, err := json.Marshal(map[string]any{"name": name, "mimeType": PDFMimeType, "parents": []string{folderID}})
++	if err != nil {
++		return nil, err
++	}
++	start := strings.Replace(c.baseURL, "/drive/v3", "/upload/drive/v3", 1) +
++		"/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,md5Checksum,thumbnailLink,parents,modifiedTime"
++	resp, err := send(c.httpClient, http.MethodPost, start, "application/json", int64(len(meta)), bytes.NewReader(meta))
++	if err != nil {
++		return nil, err
++	}
++	resp.Body.Close()
++	session := resp.Header.Get("Location")
++	if session == "" {
++		return nil, errors.New("drive returned no upload session")
++	}
++	resp, err = send(c.streamClient, http.MethodPut, session, PDFMimeType, size, body)
++	if err != nil {
++		return nil, err
++	}
++	defer resp.Body.Close()
++	return decodeDriveFile(resp.Body)
++}
+diff --git a/frontend/src/library/UploadButton.tsx b/frontend/src/library/UploadButton.tsx
+new file mode 100644
+index 0000000..17d2516
+--- /dev/null
++++ b/frontend/src/library/UploadButton.tsx
+@@ -0,0 +1,54 @@
++import { useRef } from 'react';
++import { useMutation, useQueryClient } from '@tanstack/react-query';
++import { Upload } from 'lucide-react';
++import { api, ApiError } from '../services/api';
++import { useToast } from '../components/Toast';
++
++export function UploadButton() {
++  const input = useRef<HTMLInputElement>(null);
++  const queryClient = useQueryClient();
++  const { notify } = useToast();
++  const upload = useMutation({
++    // One at a time, so a failure names how far it got.
++    mutationFn: async (files: File[]) => {
++      for (const file of files) await api.uploadBook(file);
++      return files.length;
++    },
++    onSuccess: (n) => notify(n === 1 ? 'Uploaded to Google Drive' : `Uploaded ${n} PDFs to Google Drive`),
++    onError: (err) => {
++      if (err instanceof ApiError && err.code === 'drive_write_required') {
++        // Google asks for the extra permission, then returns to the app.
++        void api.startGoogleLogin();
++        return;
++      }
++      notify(err instanceof ApiError ? err.message : 'Upload failed. Check your connection.');
++    },
++    onSettled: () => queryClient.invalidateQueries({ queryKey: ['books'] }),
++  });
++
++  return (
++    <>
++      <input
++        ref={input}
++        type="file"
++        accept="application/pdf,.pdf"
++        multiple
++        hidden
++        onChange={(e) => {
++          const files = Array.from(e.target.files ?? []);
++          e.target.value = '';
++          if (files.length) upload.mutate(files);
++        }}
++      />
++      <button
++        type="button"
++        onClick={() => input.current?.click()}
++        disabled={upload.isPending}
++        className="btn-secondary text-xs px-3"
++      >
++        <Upload className="w-3.5 h-3.5" strokeWidth={1.75} />
++        <span>{upload.isPending ? 'Uploading...' : 'Upload'}</span>
++      </button>
++    </>
++  );
++}
+diff --git a/frontend/src/pages/LibraryPage.tsx b/frontend/src/pages/LibraryPage.tsx
+index a40bc83..b8022aa 100644
+--- a/frontend/src/pages/LibraryPage.tsx
++++ b/frontend/src/pages/LibraryPage.tsx
+@@ -16,6 +16,7 @@ import { DriveFolderModal } from '../components/DriveFolderModal';
+ import { useToast } from '../components/Toast';
+ import { BookGridCard, BookListRow } from '../library/BookCard';
+ import { BookEditModal } from '../library/BookEditModal';
++import { UploadButton } from '../library/UploadButton';
+ import { formatRelativeTime } from '../lib/format';
+ import type { Book, SortOption, UserProfile, ViewMode } from '../types';
+ 
+@@ -255,6 +256,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+             <span className="hidden sm:inline">Change Folder</span>
+             <span className="sm:hidden">Folder</span>
+           </button>
++          <UploadButton />
+           <button
+             type="button"
+             onClick={() => syncMutation.mutate()}
+diff --git a/frontend/src/pages/PrivacyPage.tsx b/frontend/src/pages/PrivacyPage.tsx
+index 53fedec..202146f 100644
+--- a/frontend/src/pages/PrivacyPage.tsx
++++ b/frontend/src/pages/PrivacyPage.tsx
+@@ -1,7 +1,7 @@
+ import { Link } from 'react-router-dom';
+ 
+ const sections = [
+-  ['What Folio reads', 'Folio has read-only access to your Google Drive. It reads folder names, to let you pick a library folder, and the PDF files inside that folder.'],
++  ['What Folio reads', 'Folio can read your Google Drive. It reads folder names, to let you pick a library folder, and the PDF files inside that folder. It can also add PDFs you upload, but cannot change or delete your other files.'],
+   ['What Folio stores', 'Your Google profile (name, email, picture), encrypted Google access tokens, book details and cover thumbnails, reading progress and history, bookmarks, notes, highlights and collections. PDF files are streamed from Drive and are not stored on the server.'],
+   ['On your device', 'Folio keeps your sign-in and preferences in your browser. Books you save for offline reading stay there until you remove them or sign out.'],
+   ['Sharing', 'Your data is not sold or used for advertising. Server error reports may be sent to a monitoring service chosen by the operator.'],
+diff --git a/frontend/src/services/api.ts b/frontend/src/services/api.ts
+index 8cc07de..d1a01e0 100644
+--- a/frontend/src/services/api.ts
++++ b/frontend/src/services/api.ts
+@@ -256,6 +256,12 @@ export const api = {
+       method: 'PATCH',
+       body: JSON.stringify(payload),
+     }),
++  uploadBook: (file: File) =>
++    request<{ ok: boolean }>(`/api/books/upload?name=${encodeURIComponent(file.name)}`, {
++      method: 'POST',
++      body: file,
++      headers: { 'Content-Type': 'application/pdf' },
++    }),
+   // Sync runs in the background on the server; poll until it ends.
+   syncBooks: async (): Promise<SyncResult> => {
+     type Job = { running: boolean; result?: SyncResult; error?: string; message?: string; status?: number };

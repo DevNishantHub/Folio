@@ -131,6 +131,7 @@ func main() {
 		pr.Get("/api/books/recent", booksHandlers.Recent)
 		pr.Post("/api/books/sync", booksHandlers.Sync)
 		pr.Get("/api/books/sync", booksHandlers.SyncStatus)
+		pr.Post("/api/books/upload", booksHandlers.Upload)
 		pr.Get("/api/books/{id}", booksHandlers.Get)
 		pr.Patch("/api/books/{id}", booksHandlers.Update)
 		pr.Get("/api/books/{id}/content", booksHandlers.StreamContent)

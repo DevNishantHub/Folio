@@ -15,7 +15,7 @@ A fast, mobile-first, strictly monochrome web-based PDF book reader backed by **
 - **Installable PWA**: Web app manifest, monochrome icons, offline fallback page, and static-asset service worker (explicitly never caches `/api/*` or PDF byte streams).
 - **Security**:
   - OAuth 2.0 with database-backed CSRF `state` validation (single-use atomic delete).
-  - Read-only Drive scope (`https://www.googleapis.com/auth/drive.readonly`).
+  - Read-only Drive scope (`https://www.googleapis.com/auth/drive.readonly`), plus `drive.file` for uploads.
   - Access and refresh tokens encrypted at rest with **AES-256-GCM**.
   - Opaque server-side sessions (SHA-256 hashed in PostgreSQL) with `HttpOnly`, `Secure`, configurable `SameSite` cookies.
   - `X-CSRF-Token` header enforcement and `Origin` allowlisting on state-changing routes.
@@ -59,7 +59,7 @@ Booksgravity/
 ### Important Architectural Decisions
 
 1. **Why `drive.readonly` instead of `drive.file`?**
-   `drive.file` only grants access to files created or explicitly picked via the Google Picker API. Because this app lets users select an existing Google Drive folder and automatically synchronize PDFs uploaded directly to Drive, `drive.readonly` is the narrowest scope that fulfills the workflow while guaranteeing the backend can never modify or delete user books.
+   `drive.file` only grants access to files created or explicitly picked via the Google Picker API. Because this app lets users select an existing Google Drive folder and automatically synchronize PDFs uploaded directly to Drive, `drive.readonly` is the narrowest scope that fulfills the workflow while while `drive.file` adds uploads. The backend cannot modify or delete books it did not upload.
 2. **Why store compact cover thumbnails in PostgreSQL `BYTEA`?**
    Render's filesystem is ephemeral, and PDF binaries are never stored. Storing only the generated first-page JPEG thumbnail (capped at 250 KiB) eliminates repeated Drive thumbnail fetches and avoids needing an extra object storage bucket.
 3. **Why server-side opaque sessions instead of JWTs?**

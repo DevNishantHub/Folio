@@ -256,6 +256,12 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  uploadBook: (file: File) =>
+    request<{ ok: boolean }>(`/api/books/upload?name=${encodeURIComponent(file.name)}`, {
+      method: 'POST',
+      body: file,
+      headers: { 'Content-Type': 'application/pdf' },
+    }),
   // Sync runs in the background on the server; poll until it ends.
   syncBooks: async (): Promise<SyncResult> => {
     type Job = { running: boolean; result?: SyncResult; error?: string; message?: string; status?: number };

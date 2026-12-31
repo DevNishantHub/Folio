@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom';
 
 const sections = [
-  ['What Folio reads', 'Folio has read-only access to your Google Drive. It reads folder names, to let you pick a library folder, and the PDF files inside that folder.'],
+  ['What Folio reads', 'Folio can read your Google Drive. It reads folder names, to let you pick a library folder, and the PDF files inside that folder. It can also add PDFs you upload, but cannot change or delete your other files.'],
   ['What Folio stores', 'Your Google profile (name, email, picture), encrypted Google access tokens, book details and cover thumbnails, reading progress and history, bookmarks, notes, highlights and collections. PDF files are streamed from Drive and are not stored on the server.'],
   ['On your device', 'Folio keeps your sign-in and preferences in your browser. Books you save for offline reading stay there until you remove them or sign out.'],
   ['Sharing', 'Your data is not sold or used for advertising. Server error reports may be sent to a monitoring service chosen by the operator.'],

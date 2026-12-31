@@ -19,7 +19,7 @@ import (
 
 const (
 	SessionCookieName = "br_session"
-	OAuthScope        = "openid email profile https://www.googleapis.com/auth/drive.readonly"
+	OAuthScope        = "openid email profile https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
 )
 
 var (
@@ -439,4 +439,15 @@ func (s *Service) userRefreshLock(userID string) *sync.Mutex {
 		s.refreshLocks[userID] = mu
 	}
 	return mu
+}
+
+// DriveWriteScope lets Folio create files. It never covers editing existing ones.
+const DriveWriteScope = "https://www.googleapis.com/auth/drive.file"
+
+// CanUpload reports whether the user granted DriveWriteScope.
+func (s *Service) CanUpload(ctx context.Context, userID string) (bool, error) {
+	var ok bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM google_accounts
+		WHERE user_id = $1 AND $2 = ANY(string_to_array(scopes, ' ')))`, userID, DriveWriteScope).Scan(&ok)
+	return ok, err
 }
