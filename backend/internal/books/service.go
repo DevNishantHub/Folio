@@ -433,6 +433,12 @@ func (s *Service) Update(ctx context.Context, userID, bookID string, in UpdateIn
 	return s.Get(ctx, userID, bookID)
 }
 
+// SaveThumbnailLink replaces an expired Drive thumbnail link.
+func (s *Service) SaveThumbnailLink(ctx context.Context, userID, bookID, link string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE books SET drive_thumbnail_link = $1 WHERE id = $2 AND user_id = $3`, link, bookID, userID)
+	return err
+}
+
 // SaveCover stores a compact generated cover thumbnail image in PostgreSQL.
 func (s *Service) SaveCover(ctx context.Context, userID, bookID, mimeType string, data []byte) (string, error) {
 	sum := sha256.Sum256(data)

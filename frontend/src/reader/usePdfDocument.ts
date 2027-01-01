@@ -90,7 +90,7 @@ export function usePdfDocument(bookId: string | undefined) {
             .catch(() => undefined);
         });
 
-        if (!currentBook?.hasCover) {
+        if (!currentBook?.coverVersion) {
           renderCoverThumbnail(pdf, 360).then((blob) => {
             if (!active || !blob) return;
             api

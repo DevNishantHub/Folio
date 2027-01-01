@@ -198,23 +198,40 @@ func (h *Handlers) GetCover(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if target.ThumbnailLink != "" {
-		resp, err := h.drive.FetchThumbnail(r.Context(), sess.UserID, target.ThumbnailLink)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				ct := resp.Header.Get("Content-Type")
-				if strings.HasPrefix(ct, "image/") {
-					w.Header().Set("Content-Type", ct)
-					w.Header().Set("Cache-Control", "private, max-age=3600")
-					w.WriteHeader(http.StatusOK)
-					_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
-					return
-				}
+		if h.writeThumbnail(w, r, sess.UserID, target.ThumbnailLink) {
+			return
+		}
+		// Drive thumbnail links expire after a few hours: ask for a fresh one.
+		file, err := h.drive.GetFile(r.Context(), sess.UserID, target.DriveFileID)
+		if err == nil && file.ThumbnailLink != "" {
+			if err := h.service.SaveThumbnailLink(r.Context(), sess.UserID, bookID, file.ThumbnailLink); err != nil {
+				h.logger.Warn("save thumbnail link", "err", err, "book_id", bookID)
+			}
+			if h.writeThumbnail(w, r, sess.UserID, file.ThumbnailLink) {
+				return
 			}
 		}
 	}
 
 	w.WriteHeader(http.StatusNotFound)
+}
+
+// writeThumbnail proxies a Drive thumbnail and reports whether it was sent.
+func (h *Handlers) writeThumbnail(w http.ResponseWriter, r *http.Request, userID, link string) bool {
+	resp, err := h.drive.FetchThumbnail(r.Context(), userID, link)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	ct := resp.Header.Get("Content-Type")
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(ct, "image/") {
+		return false
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 2<<20))
+	return true
 }
 
 // UploadCover handles PUT /api/books/:id/cover for storing a compact first-page thumbnail
