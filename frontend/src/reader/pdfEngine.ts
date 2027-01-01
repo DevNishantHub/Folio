@@ -33,7 +33,7 @@ export function openPdfStream(url: string, data?: ArrayBuffer) {
     httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
     disableAutoFetch: true,
     disableStream: false,
-    rangeChunkSize: 131072, // 128 KiB range chunks — fast on mobile & gentle on Drive API
+    rangeChunkSize: 524288, // Fewer round trips per page on high-latency mobile links
     isEvalSupported: false,
   });
 }

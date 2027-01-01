@@ -455,6 +455,14 @@ function Reader({
     return [currentPage];
   }, [effectiveLayout, currentPage, numPages]);
 
+  // Two pages ahead and one back (a full spread each way in spread layout).
+  const neighbourPages = useMemo(() => {
+    const first = displayedPages[0] ?? currentPage;
+    const last = displayedPages[displayedPages.length - 1] ?? currentPage;
+    const back = effectiveLayout === 'spread' ? [first - 2, first - 1] : [first - 1];
+    return [last + 1, last + 2, ...back].filter((p) => p >= 1 && p <= numPages);
+  }, [displayedPages, currentPage, effectiveLayout, numPages]);
+
   const setSlotRef = useCallback((p: number, el: HTMLDivElement | null) => {
     if (el) pageSlotRefs.current.set(p, el);
     else pageSlotRefs.current.delete(p);
@@ -583,7 +591,7 @@ function Reader({
                     targetWidth={computedPageWidth}
                     aspectRatio={effectiveRatio(p)}
                     rotationOffset={rotation}
-                    active={visiblePages.has(p) || Math.abs(p - currentPage) <= 1}
+                    active={visiblePages.has(p) || Math.abs(p - currentPage) <= 2}
                     onPageSize={handlePageSize}
                     className="book-cover-frame"
                     highlights={marks.byPage.get(p)}
@@ -594,9 +602,10 @@ function Reader({
           ) : (
             <div
               ref={stageRef}
-              className="w-max min-w-full min-h-full flex items-center justify-center gap-4 px-3 sm:px-8 pt-16 pb-24"
+              className="relative w-max min-w-full min-h-full flex items-center justify-center gap-4 px-3 sm:px-8 pt-16 pb-24"
             >
-              {displayedPages.map((p) => (
+              {/* Neighbouring pages are drawn hidden, so turning to them is instant. */}
+              {[...displayedPages, ...neighbourPages].map((p) => (
                 <PdfPageCanvas
                   key={p}
                   doc={doc}
@@ -606,7 +615,11 @@ function Reader({
                   rotationOffset={rotation}
                   active
                   onPageSize={handlePageSize}
-                  className="book-cover-frame"
+                  className={
+                    displayedPages.includes(p)
+                      ? 'book-cover-frame'
+                      : '!absolute top-0 left-0 invisible pointer-events-none'
+                  }
                   highlights={marks.byPage.get(p)}
                 />
               ))}

@@ -45,7 +45,7 @@ export function Modal({ open, onClose, title, children, maxWidthClass = 'max-w-l
             <X className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
-        <div className="overflow-y-auto px-4 sm:px-5 py-4 flex-1">{children}</div>
+        <div className="overflow-y-auto overscroll-contain px-4 sm:px-5 py-4 flex-1">{children}</div>
       </div>
     </div>
   );

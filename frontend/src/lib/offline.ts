@@ -1,3 +1,5 @@
+import { QUERY_CACHE_KEY } from './queryCache';
+
 /** Books saved on this device, and reading progress waiting to be sent. */
 const CACHE = 'folio-offline-books';
 const PROFILE = 'folio_offline_profile';
@@ -71,7 +73,18 @@ export async function removeBook(id: string) {
 export async function clearOfflineData() {
   localStorage.removeItem(PROFILE);
   localStorage.removeItem(PENDING);
+  localStorage.removeItem(QUERY_CACHE_KEY);
   if ('caches' in window) await caches.delete(CACHE);
+}
+
+/** Session ended: drop cached account data but keep downloaded books. */
+export function forgetProfile() {
+  try {
+    localStorage.removeItem(PROFILE);
+    localStorage.removeItem(QUERY_CACHE_KEY);
+  } catch {
+    // storage blocked
+  }
 }
 
 export const cachedProfile = <T>() => read<T>(PROFILE);

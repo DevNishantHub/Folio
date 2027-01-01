@@ -1,5 +1,11 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ApiError, api } from '../services/api';
+import { ApiError, api, setCSRFToken } from '../services/api';
+import { cachedProfile } from '../lib/offline';
+import type { UserProfile } from '../types';
+
+// Show the last signed-in user at once; /me re-checks in the background.
+const remembered = cachedProfile<UserProfile>() ?? undefined;
+if (remembered) setCSRFToken(remembered.csrfToken);
 
 export function useAuth() {
   const queryClient = useQueryClient();
@@ -7,6 +13,8 @@ export function useAuth() {
   const query = useQuery({
     queryKey: ['auth', 'me'],
     queryFn: api.me,
+    initialData: remembered,
+    initialDataUpdatedAt: 0,
     retry: (failureCount, err) => {
       if (err instanceof ApiError && err.status === 401) return false;
       return failureCount < 1;
@@ -22,13 +30,14 @@ export function useAuth() {
     queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
   };
 
-  const authCheckFailed =
-    Boolean(query.error) && !(query.error instanceof ApiError && query.error.status === 401);
+  const signedOut = query.error instanceof ApiError && query.error.status === 401;
+  const authCheckFailed = Boolean(query.error) && !signedOut;
+  const user = signedOut ? null : (query.data ?? null);
 
   return {
-    user: query.data ?? null,
+    user,
     isLoading: query.isLoading,
-    isAuthenticated: Boolean(query.data),
+    isAuthenticated: Boolean(user),
     error: authCheckFailed ? query.error : null,
     refetch: query.refetch,
     logout,

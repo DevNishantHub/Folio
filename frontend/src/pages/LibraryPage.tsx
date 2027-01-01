@@ -235,7 +235,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
   }
 
   return (
-    <div className="space-y-8 min-w-0">
+    <div className="space-y-5 sm:space-y-8 min-w-0">
       {/* Header row */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div className="min-w-0">
@@ -274,12 +274,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
 
       {/* Continue Reading spotlight */}
       {continueBook && !hasFilters && (
-        <section aria-label="Continue reading" className="border-t border-b border-border py-5">
+        <section aria-label="Continue reading" className="border-t border-b border-border py-4 sm:py-5">
           <div className="text-[11px] uppercase tracking-widest text-fg-muted mb-3">
             Continue Reading
           </div>
           <div className="flex items-center gap-4 sm:gap-6">
-            <Link to={`/read/${continueBook.id}`} className="w-16 sm:w-20 shrink-0">
+            <Link to={`/read/${continueBook.id}`} className="w-20 shrink-0">
               <BookCover book={continueBook} compact />
             </Link>
             <div className="min-w-0 flex-1 space-y-1.5">
@@ -307,7 +307,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
                 />
               </div>
               <div className="pt-2">
-                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-5 py-1.5 min-h-[38px]">
+                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-5 py-1.5 min-h-[44px]">
                   Resume
                 </Link>
               </div>
@@ -365,7 +365,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <button
                 type="button"
                 onClick={() => setSearchInput('')}
-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-fg-muted hover:text-fg"
+                className="absolute right-0 top-1/2 -translate-y-1/2 p-3.5 text-fg-muted hover:text-fg"
                 aria-label="Clear search"
               >
                 <X className="w-3.5 h-3.5" />
@@ -386,11 +386,11 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <option value="author">Author</option>
             </select>
 
-            <div className="flex border border-border rounded-sm overflow-hidden shrink-0 h-[42px]">
+            <div className="flex border border-border rounded-sm overflow-hidden shrink-0 h-11">
               <button
                 type="button"
                 onClick={() => setViewMode('grid')}
-                className={`w-[42px] h-full flex items-center justify-center transition-colors ${
+                className={`w-11 h-full flex items-center justify-center transition-colors ${
                   viewMode === 'grid' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
                 }`}
                 aria-label="Grid view"
@@ -401,7 +401,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <button
                 type="button"
                 onClick={() => setViewMode('list')}
-                className={`w-[42px] h-full flex items-center justify-center border-l border-border transition-colors ${
+                className={`w-11 h-full flex items-center justify-center border-l border-border transition-colors ${
                   viewMode === 'list' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
                 }`}
                 aria-label="List view"
@@ -419,7 +419,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
             <select
               value={collectionId}
               onChange={(e) => setCollectionId(e.target.value)}
-              className="select-field py-1.5 min-h-[36px] text-xs"
+              className="select-field py-1.5 text-xs shrink-0 max-w-[60vw]"
               aria-label="Filter by collection"
             >
               <option value="">All collections</option>
@@ -434,7 +434,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
               <select
                 value={folderFilter}
                 onChange={(e) => setFolderFilter(e.target.value)}
-                className="select-field py-1.5 min-h-[36px] text-xs"
+                className="select-field py-1.5 text-xs shrink-0 max-w-[60vw]"
                 aria-label="Filter by folder"
               >
                 <option value="">All folders</option>

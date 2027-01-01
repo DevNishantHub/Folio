@@ -36,7 +36,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       {/* Centered above mobile nav / reader scrubber so it never blocks right-edge buttons */}
       <div
-        className="fixed bottom-20 left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none"
+        className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none"
         role="status"
         aria-live="polite"
       >

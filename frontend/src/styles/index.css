@@ -300,3 +300,29 @@
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+/* Touch devices */
+button,
+a,
+select,
+input {
+  touch-action: manipulation;
+}
+@media (pointer: coarse) {
+  /* iOS zooms the page when a focused field is under 16px. */
+  input:not([type='range']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+  .btn-primary,
+  .btn-secondary,
+  .input-field,
+  .select-field {
+    min-height: 44px;
+  }
+  .btn-icon {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

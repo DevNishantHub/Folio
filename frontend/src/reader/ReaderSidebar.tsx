@@ -424,7 +424,7 @@ export function ReaderSidebar({
                       <button
                         type="button"
                         onClick={() => onDeleteBookmark(bm.id)}
-                        className="btn-icon min-w-[36px] min-h-[36px]"
+                        className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
                         aria-label="Delete bookmark"
                       >
                         <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
@@ -489,7 +489,7 @@ export function ReaderSidebar({
                                   }
                                   setEditingNoteId(null);
                                 }}
-                                className="btn-icon min-w-[32px] min-h-[32px]"
+                                className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
                                 aria-label="Save edited note"
                               >
                                 <Check className="w-3.5 h-3.5" />
@@ -501,7 +501,7 @@ export function ReaderSidebar({
                                   setEditingNoteId(n.id);
                                   setEditingContent(n.content);
                                 }}
-                                className="btn-icon min-w-[32px] min-h-[32px]"
+                                className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
                                 aria-label="Edit note"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
@@ -510,7 +510,7 @@ export function ReaderSidebar({
                             <button
                               type="button"
                               onClick={() => onDeleteNote(n.id)}
-                              className="btn-icon min-w-[32px] min-h-[32px]"
+                              className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
                               aria-label="Delete note"
                             >
                               <Trash2 className="w-3.5 h-3.5" />

@@ -1,15 +1,16 @@
 import { expect, test, type Page } from '@playwright/test';
 
 // The API is mocked, so these cover the frontend only and need no Google account.
-function tinyPdf(text: string) {
+function tinyPdf(text: string, pages = 1) {
   const stream = `BT /F1 24 Tf 40 700 Td (${text}) Tj ET`;
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Pages /Kids [${Array(pages).fill('3 0 R').map((ref, i) => (i ? `${5 + i} 0 R` : ref)).join(' ')}] /Count ${pages} >>`,
     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
     `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
   ];
+  for (let i = 1; i < pages; i++) objects.push(objects[2]);
   let out = '%PDF-1.4\n';
   const offsets = objects.map((body, i) => {
     const at = out.length;
@@ -17,8 +18,8 @@ function tinyPdf(text: string) {
     return at;
   });
   const xref = out.length;
-  out += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
-  return Buffer.from(`${out}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+  return Buffer.from(`${out}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
 }
 
 const user = { id: 'u1', email: 'a@b.c', displayName: 'Ann', avatarUrl: '', driveConnected: true, csrfToken: 't' };
@@ -98,4 +99,40 @@ test('a saved book opens without a connection', async ({ page, context }) => {
   await context.setOffline(true);
   await page.reload();
   await expect(page.locator('.textLayer')).toContainText('Hello Folio');
+});
+
+test('a returning user sees the app before the server answers', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
+
+  await page.unroute('**/api/**');
+  await page.route('**/api/**', () => new Promise(() => undefined));
+  await page.reload();
+  await expect(page.getByRole('navigation').first()).toBeAttached();
+  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
+});
+
+test('an expired session still ends up on login', async ({ page }) => {
+  await mockApi(page);
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
+
+  await page.unroute('**/api/**');
+  await page.route('**/api/**', (route) => route.fulfill({ status: 401, json: {} }));
+  await page.reload();
+  await expect(page).toHaveURL(/\/login/);
+});
+
+test('the next page is drawn before the reader turns to it', async ({ page }) => {
+  await mockApi(page);
+  await page.route('**/content', (route) =>
+    route.fulfill({ contentType: 'application/pdf', body: tinyPdf('Hello Folio', 5) })
+  );
+  await page.goto('/read/b1');
+  const next = page.locator('[data-pdf-page="2"] canvas');
+  await expect(next).toHaveCSS('opacity', '1');
+  await expect(next).toBeHidden();
+  await page.keyboard.press('ArrowRight');
+  await expect(next).toBeVisible();
 });

@@ -52,7 +52,7 @@ export const BookGridCard = React.memo(function BookGridCard({ book, onEdit }: B
         <button
           type="button"
           onClick={() => onEdit(book)}
-          className="inline-flex items-center justify-center w-7 h-7 -mr-1.5 text-fg-muted hover:text-fg hover:bg-surface-muted rounded-sm transition-colors sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 shrink-0"
+          className="inline-flex items-center justify-center w-11 h-11 sm:w-7 sm:h-7 -mr-3 sm:-mr-1.5 text-fg-muted hover:text-fg hover:bg-surface-muted rounded-sm transition-colors sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 shrink-0"
           aria-label={`Edit details for ${book.title}`}
           title="Edit details"
         >

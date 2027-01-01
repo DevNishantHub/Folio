@@ -68,7 +68,7 @@ export function AppShell({ children, theme, onCycleTheme }: AppShellProps) {
       </header>
 
       {/* Main page content */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-12 min-w-0">
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 min-w-0">
         {children}
       </main>
 

@@ -123,7 +123,7 @@ export function ReaderBottomBar({
                   setPageInput(String(currentPage));
                   setPageInputOpen(true);
                 }}
-                className="px-3 py-1.5 min-h-[36px] rounded-sm text-xs text-fg hover:bg-surface-muted transition-colors tabular-nums"
+                className="px-3 py-1.5 min-h-[44px] rounded-sm text-xs text-fg hover:bg-surface-muted transition-colors tabular-nums"
                 title="Click to jump to a page"
               >
                 <span className="font-medium">{displayPage}</span>

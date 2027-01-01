@@ -131,6 +131,7 @@ export const api = {
       if (err instanceof ApiError && err.status === 401) {
         setSessionToken('');
         setCSRFToken('');
+        offline.forgetProfile();
       }
       throw err;
     }

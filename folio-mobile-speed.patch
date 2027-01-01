@@ -1,0 +1,704 @@
+diff --git a/backend/internal/middleware/middleware.go b/backend/internal/middleware/middleware.go
+index 367e317..69bada5 100644
+--- a/backend/internal/middleware/middleware.go
++++ b/backend/internal/middleware/middleware.go
+@@ -44,7 +44,7 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
+ 					h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS")
+ 					h.Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Range, If-Range, If-None-Match, X-CSRF-Token")
+ 					h.Set("Access-Control-Expose-Headers", "Accept-Ranges, Content-Encoding, Content-Length, Content-Range, ETag, Last-Modified")
+-					h.Set("Access-Control-Max-Age", "600")
++					h.Set("Access-Control-Max-Age", "7200")
+ 				}
+ 			}
+ 
+diff --git a/frontend/e2e/app.spec.ts b/frontend/e2e/app.spec.ts
+index 2bcdd51..7c7915e 100644
+--- a/frontend/e2e/app.spec.ts
++++ b/frontend/e2e/app.spec.ts
+@@ -1,15 +1,16 @@
+ import { expect, test, type Page } from '@playwright/test';
+ 
+ // The API is mocked, so these cover the frontend only and need no Google account.
+-function tinyPdf(text: string) {
++function tinyPdf(text: string, pages = 1) {
+   const stream = `BT /F1 24 Tf 40 700 Td (${text}) Tj ET`;
+   const objects = [
+     '<< /Type /Catalog /Pages 2 0 R >>',
+-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
++    `<< /Type /Pages /Kids [${Array(pages).fill('3 0 R').map((ref, i) => (i ? `${5 + i} 0 R` : ref)).join(' ')}] /Count ${pages} >>`,
+     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+     `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+   ];
++  for (let i = 1; i < pages; i++) objects.push(objects[2]);
+   let out = '%PDF-1.4\n';
+   const offsets = objects.map((body, i) => {
+     const at = out.length;
+@@ -17,8 +18,8 @@ function tinyPdf(text: string) {
+     return at;
+   });
+   const xref = out.length;
+-  out += `xref\n0 6\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
+-  return Buffer.from(`${out}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
++  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
++  return Buffer.from(`${out}trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`);
+ }
+ 
+ const user = { id: 'u1', email: 'a@b.c', displayName: 'Ann', avatarUrl: '', driveConnected: true, csrfToken: 't' };
+@@ -99,3 +100,39 @@ test('a saved book opens without a connection', async ({ page, context }) => {
+   await page.reload();
+   await expect(page.locator('.textLayer')).toContainText('Hello Folio');
+ });
++
++test('a returning user sees the app before the server answers', async ({ page }) => {
++  await mockApi(page);
++  await page.goto('/');
++  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
++
++  await page.unroute('**/api/**');
++  await page.route('**/api/**', () => new Promise(() => undefined));
++  await page.reload();
++  await expect(page.getByRole('navigation').first()).toBeAttached();
++  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
++});
++
++test('an expired session still ends up on login', async ({ page }) => {
++  await mockApi(page);
++  await page.goto('/');
++  await expect(page.getByRole('heading', { name: /Choose your Google Drive folder/ })).toBeVisible();
++
++  await page.unroute('**/api/**');
++  await page.route('**/api/**', (route) => route.fulfill({ status: 401, json: {} }));
++  await page.reload();
++  await expect(page).toHaveURL(/\/login/);
++});
++
++test('the next page is drawn before the reader turns to it', async ({ page }) => {
++  await mockApi(page);
++  await page.route('**/content', (route) =>
++    route.fulfill({ contentType: 'application/pdf', body: tinyPdf('Hello Folio', 5) })
++  );
++  await page.goto('/read/b1');
++  const next = page.locator('[data-pdf-page="2"] canvas');
++  await expect(next).toHaveCSS('opacity', '1');
++  await expect(next).toBeHidden();
++  await page.keyboard.press('ArrowRight');
++  await expect(next).toBeVisible();
++});
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 645d2f2..e404537 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -1,5 +1,5 @@
+-import { Suspense, lazy } from 'react';
+-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
++import { Suspense, lazy, useEffect, useState } from 'react';
++import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom';
+ import { Loader2 } from 'lucide-react';
+ import { useAuth } from './hooks/useAuth';
+ import { useTheme } from './hooks/useTheme';
+@@ -17,14 +17,19 @@ import { TermsPage } from './pages/TermsPage';
+ import { SettingsPage } from './pages/SettingsPage';
+ 
+ // Code-split PDF.js reader so it never bloats the initial library bundle.
+-const ReaderPage = lazy(() =>
+-  import('./pages/ReaderPage').then((mod) => ({ default: mod.ReaderPage }))
+-);
++const loadReader = () => import('./pages/ReaderPage');
++const ReaderPage = lazy(() => loadReader().then((mod) => ({ default: mod.ReaderPage })));
+ 
+ function FullscreenLoader() {
++  const [slow, setSlow] = useState(false);
++  useEffect(() => {
++    const id = window.setTimeout(() => setSlow(true), 3000);
++    return () => window.clearTimeout(id);
++  }, []);
+   return (
+-    <div className="min-h-[100dvh] flex items-center justify-center bg-bg text-fg-secondary">
++    <div className="min-h-[100dvh] flex flex-col gap-3 items-center justify-center bg-bg text-fg-secondary">
+       <Loader2 className="w-5 h-5 animate-spin" strokeWidth={1.75} />
++      {slow && <p className="text-xs" role="status">Server is waking up. This can take a minute.</p>}
+     </div>
+   );
+ }
+@@ -33,6 +38,14 @@ export function App() {
+   const { user, isLoading, error, logout } = useAuth();
+   const { theme, setTheme, cycleTheme, invertPdfInDark, toggleInvertPdf } = useTheme();
+ 
++  // Fetch the reader code while idle so opening a book doesn't wait for it.
++  const signedIn = Boolean(user);
++  useEffect(() => {
++    if (!signedIn) return;
++    const id = window.setTimeout(() => void loadReader().catch(() => undefined), 2000);
++    return () => window.clearTimeout(id);
++  }, [signedIn]);
++
+   if (isLoading) {
+     return <FullscreenLoader />;
+   }
+@@ -65,47 +78,27 @@ export function App() {
+             }
+           />
+ 
++          {/* One shared shell, so the header and tab bar stay mounted between pages. */}
+           <Route
+-            path="/"
+-            element={
+-              user ? (
+-                <AppShell theme={theme} onCycleTheme={cycleTheme}>
+-                  <LibraryPage user={user} />
+-                </AppShell>
+-              ) : (
+-                <Navigate to="/login" replace />
+-              )
+-            }
+-          />
+-          <Route
+-            path="/recent"
+-            element={
+-              user ? (
+-                <AppShell theme={theme} onCycleTheme={cycleTheme}>
+-                  <RecentPage />
+-                </AppShell>
+-              ) : (
+-                <Navigate to="/login" replace />
+-              )
+-            }
+-          />
+-          <Route
+-            path="/collections"
+             element={
+               user ? (
+                 <AppShell theme={theme} onCycleTheme={cycleTheme}>
+-                  <CollectionsPage />
++                  <Outlet />
+                 </AppShell>
+               ) : (
+                 <Navigate to="/login" replace />
+               )
+             }
+-          />
+-          <Route
+-            path="/settings"
+-            element={
+-              user ? (
+-                <AppShell theme={theme} onCycleTheme={cycleTheme}>
++          >
++            <Route path="/" element={user && <LibraryPage user={user} />} />
++            <Route path="/recent" element={<RecentPage />} />
++            <Route path="/collections" element={<CollectionsPage />} />
++            <Route path="/stats" element={<StatsPage />} />
++            <Route path="/offline" element={<OfflinePage />} />
++            <Route
++              path="/settings"
++              element={
++                user && (
+                   <SettingsPage
+                     user={user}
+                     theme={theme}
+@@ -114,30 +107,12 @@ export function App() {
+                     onToggleInvertPdf={toggleInvertPdf}
+                     onLogout={logout}
+                   />
+-                </AppShell>
+-              ) : (
+-                <Navigate to="/login" replace />
+-              )
+-            }
+-          />
+-          <Route path="/privacy" element={<PrivacyPage />} />
+-          <Route path="/terms" element={<TermsPage />} />
+-          {[
+-            ['/stats', <StatsPage />] as const,
+-            ['/offline', <OfflinePage />] as const,
+-          ].map(([path, page]) => (
+-            <Route
+-              key={path}
+-              path={path}
+-              element={
+-                user ? (
+-                  <AppShell theme={theme} onCycleTheme={cycleTheme}>{page}</AppShell>
+-                ) : (
+-                  <Navigate to="/login" replace />
+                 )
+               }
+             />
+-          ))}
++          </Route>
++          <Route path="/privacy" element={<PrivacyPage />} />
++          <Route path="/terms" element={<TermsPage />} />
+           <Route path="*" element={<Navigate to="/" replace />} />
+         </Routes>
+       </BrowserRouter>
+diff --git a/frontend/src/components/AppShell.tsx b/frontend/src/components/AppShell.tsx
+index a4f0b29..9e2e3b9 100644
+--- a/frontend/src/components/AppShell.tsx
++++ b/frontend/src/components/AppShell.tsx
+@@ -68,7 +68,7 @@ export function AppShell({ children, theme, onCycleTheme }: AppShellProps) {
+       </header>
+ 
+       {/* Main page content */}
+-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-24 md:pb-12 min-w-0">
++      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 pb-[calc(6rem+env(safe-area-inset-bottom))] md:pb-12 min-w-0">
+         {children}
+       </main>
+ 
+diff --git a/frontend/src/components/Modal.tsx b/frontend/src/components/Modal.tsx
+index 6a6f774..9f166af 100644
+--- a/frontend/src/components/Modal.tsx
++++ b/frontend/src/components/Modal.tsx
+@@ -45,7 +45,7 @@ export function Modal({ open, onClose, title, children, maxWidthClass = 'max-w-l
+             <X className="w-4 h-4" strokeWidth={1.75} />
+           </button>
+         </div>
+-        <div className="overflow-y-auto px-4 sm:px-5 py-4 flex-1">{children}</div>
++        <div className="overflow-y-auto overscroll-contain px-4 sm:px-5 py-4 flex-1">{children}</div>
+       </div>
+     </div>
+   );
+diff --git a/frontend/src/components/Toast.tsx b/frontend/src/components/Toast.tsx
+index 0cd0632..3c924f5 100644
+--- a/frontend/src/components/Toast.tsx
++++ b/frontend/src/components/Toast.tsx
+@@ -36,7 +36,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
+       {children}
+       {/* Centered above mobile nav / reader scrubber so it never blocks right-edge buttons */}
+       <div
+-        className="fixed bottom-20 left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none"
++        className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] left-4 right-4 sm:left-1/2 sm:right-auto sm:-translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none"
+         role="status"
+         aria-live="polite"
+       >
+diff --git a/frontend/src/hooks/useAuth.ts b/frontend/src/hooks/useAuth.ts
+index 6381369..24a84f4 100644
+--- a/frontend/src/hooks/useAuth.ts
++++ b/frontend/src/hooks/useAuth.ts
+@@ -1,5 +1,11 @@
+ import { useQuery, useQueryClient } from '@tanstack/react-query';
+-import { ApiError, api } from '../services/api';
++import { ApiError, api, setCSRFToken } from '../services/api';
++import { cachedProfile } from '../lib/offline';
++import type { UserProfile } from '../types';
++
++// Show the last signed-in user at once; /me re-checks in the background.
++const remembered = cachedProfile<UserProfile>() ?? undefined;
++if (remembered) setCSRFToken(remembered.csrfToken);
+ 
+ export function useAuth() {
+   const queryClient = useQueryClient();
+@@ -7,6 +13,8 @@ export function useAuth() {
+   const query = useQuery({
+     queryKey: ['auth', 'me'],
+     queryFn: api.me,
++    initialData: remembered,
++    initialDataUpdatedAt: 0,
+     retry: (failureCount, err) => {
+       if (err instanceof ApiError && err.status === 401) return false;
+       return failureCount < 1;
+@@ -22,13 +30,14 @@ export function useAuth() {
+     queryClient.removeQueries({ predicate: (q) => q.queryKey[0] !== 'auth' });
+   };
+ 
+-  const authCheckFailed =
+-    Boolean(query.error) && !(query.error instanceof ApiError && query.error.status === 401);
++  const signedOut = query.error instanceof ApiError && query.error.status === 401;
++  const authCheckFailed = Boolean(query.error) && !signedOut;
++  const user = signedOut ? null : (query.data ?? null);
+ 
+   return {
+-    user: query.data ?? null,
++    user,
+     isLoading: query.isLoading,
+-    isAuthenticated: Boolean(query.data),
++    isAuthenticated: Boolean(user),
+     error: authCheckFailed ? query.error : null,
+     refetch: query.refetch,
+     logout,
+diff --git a/frontend/src/lib/offline.ts b/frontend/src/lib/offline.ts
+index 7a8606f..86b547a 100644
+--- a/frontend/src/lib/offline.ts
++++ b/frontend/src/lib/offline.ts
+@@ -1,3 +1,5 @@
++import { QUERY_CACHE_KEY } from './queryCache';
++
+ /** Books saved on this device, and reading progress waiting to be sent. */
+ const CACHE = 'folio-offline-books';
+ const PROFILE = 'folio_offline_profile';
+@@ -71,9 +73,20 @@ export async function removeBook(id: string) {
+ export async function clearOfflineData() {
+   localStorage.removeItem(PROFILE);
+   localStorage.removeItem(PENDING);
++  localStorage.removeItem(QUERY_CACHE_KEY);
+   if ('caches' in window) await caches.delete(CACHE);
+ }
+ 
++/** Session ended: drop cached account data but keep downloaded books. */
++export function forgetProfile() {
++  try {
++    localStorage.removeItem(PROFILE);
++    localStorage.removeItem(QUERY_CACHE_KEY);
++  } catch {
++    // storage blocked
++  }
++}
++
+ export const cachedProfile = <T>() => read<T>(PROFILE);
+ 
+ export async function rememberProfile(profile: { id: string }) {
+diff --git a/frontend/src/lib/queryCache.ts b/frontend/src/lib/queryCache.ts
+new file mode 100644
+index 0000000..3ec25c4
+--- /dev/null
++++ b/frontend/src/lib/queryCache.ts
+@@ -0,0 +1,31 @@
++/** Keeps the last library lists on the device so pages draw before the server answers. */
++import { dehydrate, hydrate, type QueryClient } from '@tanstack/react-query';
++
++export const QUERY_CACHE_KEY = 'folio_query_cache';
++const PERSISTED = ['books', 'collections', 'reading'];
++
++export function persistQueries(client: QueryClient) {
++  try {
++    hydrate(client, JSON.parse(localStorage.getItem(QUERY_CACHE_KEY) ?? 'null'));
++  } catch {
++    // unreadable or blocked storage: start empty
++  }
++  const save = () => {
++    const state = dehydrate(client, {
++      shouldDehydrateQuery: (q) =>
++        q.state.data !== undefined &&
++        PERSISTED.includes(q.queryKey[0] as string) &&
++        !(q.queryKey[1] as { q?: string } | undefined)?.q,
++    });
++    try {
++      localStorage.setItem(QUERY_CACHE_KEY, JSON.stringify(state));
++    } catch {
++      // storage full or blocked
++    }
++  };
++  // Phones often kill background tabs without firing unload.
++  document.addEventListener('visibilitychange', () => {
++    if (document.visibilityState === 'hidden') save();
++  });
++  window.addEventListener('pagehide', save);
++}
+diff --git a/frontend/src/library/BookCard.tsx b/frontend/src/library/BookCard.tsx
+index e6d2e82..f592d48 100644
+--- a/frontend/src/library/BookCard.tsx
++++ b/frontend/src/library/BookCard.tsx
+@@ -52,7 +52,7 @@ export const BookGridCard = React.memo(function BookGridCard({ book, onEdit }: B
+         <button
+           type="button"
+           onClick={() => onEdit(book)}
+-          className="inline-flex items-center justify-center w-7 h-7 -mr-1.5 text-fg-muted hover:text-fg hover:bg-surface-muted rounded-sm transition-colors sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 shrink-0"
++          className="inline-flex items-center justify-center w-11 h-11 sm:w-7 sm:h-7 -mr-3 sm:-mr-1.5 text-fg-muted hover:text-fg hover:bg-surface-muted rounded-sm transition-colors sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 shrink-0"
+           aria-label={`Edit details for ${book.title}`}
+           title="Edit details"
+         >
+diff --git a/frontend/src/main.tsx b/frontend/src/main.tsx
+index 5828b92..02557f9 100644
+--- a/frontend/src/main.tsx
++++ b/frontend/src/main.tsx
+@@ -3,12 +3,14 @@ import { createRoot } from 'react-dom/client';
+ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+ import { App } from './App';
+ import { api } from './services/api';
++import { persistQueries } from './lib/queryCache';
+ import './styles/index.css';
+ 
+ const queryClient = new QueryClient({
+   defaultOptions: {
+     queries: {
+       staleTime: 60 * 1000,
++      gcTime: 24 * 60 * 60 * 1000,
+       refetchOnWindowFocus: false,
+       retry: 1,
+       // Saved books must still load without a connection.
+@@ -17,6 +19,8 @@ const queryClient = new QueryClient({
+   },
+ });
+ 
++persistQueries(queryClient);
++
+ window.addEventListener('online', () => void api.flushProgress());
+ 
+ if ('serviceWorker' in navigator && import.meta.env.PROD) {
+diff --git a/frontend/src/pages/LibraryPage.tsx b/frontend/src/pages/LibraryPage.tsx
+index b8022aa..139f76d 100644
+--- a/frontend/src/pages/LibraryPage.tsx
++++ b/frontend/src/pages/LibraryPage.tsx
+@@ -235,7 +235,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+   }
+ 
+   return (
+-    <div className="space-y-8 min-w-0">
++    <div className="space-y-5 sm:space-y-8 min-w-0">
+       {/* Header row */}
+       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+         <div className="min-w-0">
+@@ -274,12 +274,12 @@ export function LibraryPage({ user }: LibraryPageProps) {
+ 
+       {/* Continue Reading spotlight */}
+       {continueBook && !hasFilters && (
+-        <section aria-label="Continue reading" className="border-t border-b border-border py-5">
++        <section aria-label="Continue reading" className="border-t border-b border-border py-4 sm:py-5">
+           <div className="text-[11px] uppercase tracking-widest text-fg-muted mb-3">
+             Continue Reading
+           </div>
+           <div className="flex items-center gap-4 sm:gap-6">
+-            <Link to={`/read/${continueBook.id}`} className="w-16 sm:w-20 shrink-0">
++            <Link to={`/read/${continueBook.id}`} className="w-20 shrink-0">
+               <BookCover book={continueBook} compact />
+             </Link>
+             <div className="min-w-0 flex-1 space-y-1.5">
+@@ -307,7 +307,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+                 />
+               </div>
+               <div className="pt-2">
+-                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-5 py-1.5 min-h-[38px]">
++                <Link to={`/read/${continueBook.id}`} className="btn-primary text-xs px-5 py-1.5 min-h-[44px]">
+                   Resume
+                 </Link>
+               </div>
+@@ -365,7 +365,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+               <button
+                 type="button"
+                 onClick={() => setSearchInput('')}
+-                className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-fg-muted hover:text-fg"
++                className="absolute right-0 top-1/2 -translate-y-1/2 p-3.5 text-fg-muted hover:text-fg"
+                 aria-label="Clear search"
+               >
+                 <X className="w-3.5 h-3.5" />
+@@ -386,11 +386,11 @@ export function LibraryPage({ user }: LibraryPageProps) {
+               <option value="author">Author</option>
+             </select>
+ 
+-            <div className="flex border border-border rounded-sm overflow-hidden shrink-0 h-[42px]">
++            <div className="flex border border-border rounded-sm overflow-hidden shrink-0 h-11">
+               <button
+                 type="button"
+                 onClick={() => setViewMode('grid')}
+-                className={`w-[42px] h-full flex items-center justify-center transition-colors ${
++                className={`w-11 h-full flex items-center justify-center transition-colors ${
+                   viewMode === 'grid' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
+                 }`}
+                 aria-label="Grid view"
+@@ -401,7 +401,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+               <button
+                 type="button"
+                 onClick={() => setViewMode('list')}
+-                className={`w-[42px] h-full flex items-center justify-center border-l border-border transition-colors ${
++                className={`w-11 h-full flex items-center justify-center border-l border-border transition-colors ${
+                   viewMode === 'list' ? 'bg-btn-primary-bg text-btn-primary-fg' : 'text-fg-secondary hover:bg-surface-muted'
+                 }`}
+                 aria-label="List view"
+@@ -419,7 +419,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+             <select
+               value={collectionId}
+               onChange={(e) => setCollectionId(e.target.value)}
+-              className="select-field py-1.5 min-h-[36px] text-xs"
++              className="select-field py-1.5 text-xs shrink-0 max-w-[60vw]"
+               aria-label="Filter by collection"
+             >
+               <option value="">All collections</option>
+@@ -434,7 +434,7 @@ export function LibraryPage({ user }: LibraryPageProps) {
+               <select
+                 value={folderFilter}
+                 onChange={(e) => setFolderFilter(e.target.value)}
+-                className="select-field py-1.5 min-h-[36px] text-xs"
++                className="select-field py-1.5 text-xs shrink-0 max-w-[60vw]"
+                 aria-label="Filter by folder"
+               >
+                 <option value="">All folders</option>
+diff --git a/frontend/src/pages/ReaderPage.tsx b/frontend/src/pages/ReaderPage.tsx
+index c8f8d7f..1e3e685 100644
+--- a/frontend/src/pages/ReaderPage.tsx
++++ b/frontend/src/pages/ReaderPage.tsx
+@@ -455,6 +455,14 @@ function Reader({
+     return [currentPage];
+   }, [effectiveLayout, currentPage, numPages]);
+ 
++  // Two pages ahead and one back (a full spread each way in spread layout).
++  const neighbourPages = useMemo(() => {
++    const first = displayedPages[0] ?? currentPage;
++    const last = displayedPages[displayedPages.length - 1] ?? currentPage;
++    const back = effectiveLayout === 'spread' ? [first - 2, first - 1] : [first - 1];
++    return [last + 1, last + 2, ...back].filter((p) => p >= 1 && p <= numPages);
++  }, [displayedPages, currentPage, effectiveLayout, numPages]);
++
+   const setSlotRef = useCallback((p: number, el: HTMLDivElement | null) => {
+     if (el) pageSlotRefs.current.set(p, el);
+     else pageSlotRefs.current.delete(p);
+@@ -583,7 +591,7 @@ function Reader({
+                     targetWidth={computedPageWidth}
+                     aspectRatio={effectiveRatio(p)}
+                     rotationOffset={rotation}
+-                    active={visiblePages.has(p) || Math.abs(p - currentPage) <= 1}
++                    active={visiblePages.has(p) || Math.abs(p - currentPage) <= 2}
+                     onPageSize={handlePageSize}
+                     className="book-cover-frame"
+                     highlights={marks.byPage.get(p)}
+@@ -594,9 +602,10 @@ function Reader({
+           ) : (
+             <div
+               ref={stageRef}
+-              className="w-max min-w-full min-h-full flex items-center justify-center gap-4 px-3 sm:px-8 pt-16 pb-24"
++              className="relative w-max min-w-full min-h-full flex items-center justify-center gap-4 px-3 sm:px-8 pt-16 pb-24"
+             >
+-              {displayedPages.map((p) => (
++              {/* Neighbouring pages are drawn hidden, so turning to them is instant. */}
++              {[...displayedPages, ...neighbourPages].map((p) => (
+                 <PdfPageCanvas
+                   key={p}
+                   doc={doc}
+@@ -606,7 +615,11 @@ function Reader({
+                   rotationOffset={rotation}
+                   active
+                   onPageSize={handlePageSize}
+-                  className="book-cover-frame"
++                  className={
++                    displayedPages.includes(p)
++                      ? 'book-cover-frame'
++                      : '!absolute top-0 left-0 invisible pointer-events-none'
++                  }
+                   highlights={marks.byPage.get(p)}
+                 />
+               ))}
+diff --git a/frontend/src/reader/ReaderBottomBar.tsx b/frontend/src/reader/ReaderBottomBar.tsx
+index d27847e..75c9733 100644
+--- a/frontend/src/reader/ReaderBottomBar.tsx
++++ b/frontend/src/reader/ReaderBottomBar.tsx
+@@ -123,7 +123,7 @@ export function ReaderBottomBar({
+                   setPageInput(String(currentPage));
+                   setPageInputOpen(true);
+                 }}
+-                className="px-3 py-1.5 min-h-[36px] rounded-sm text-xs text-fg hover:bg-surface-muted transition-colors tabular-nums"
++                className="px-3 py-1.5 min-h-[44px] rounded-sm text-xs text-fg hover:bg-surface-muted transition-colors tabular-nums"
+                 title="Click to jump to a page"
+               >
+                 <span className="font-medium">{displayPage}</span>
+diff --git a/frontend/src/reader/ReaderSidebar.tsx b/frontend/src/reader/ReaderSidebar.tsx
+index 6c7d2f2..8805f73 100644
+--- a/frontend/src/reader/ReaderSidebar.tsx
++++ b/frontend/src/reader/ReaderSidebar.tsx
+@@ -424,7 +424,7 @@ export function ReaderSidebar({
+                       <button
+                         type="button"
+                         onClick={() => onDeleteBookmark(bm.id)}
+-                        className="btn-icon min-w-[36px] min-h-[36px]"
++                        className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
+                         aria-label="Delete bookmark"
+                       >
+                         <Trash2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+@@ -489,7 +489,7 @@ export function ReaderSidebar({
+                                   }
+                                   setEditingNoteId(null);
+                                 }}
+-                                className="btn-icon min-w-[32px] min-h-[32px]"
++                                className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
+                                 aria-label="Save edited note"
+                               >
+                                 <Check className="w-3.5 h-3.5" />
+@@ -501,7 +501,7 @@ export function ReaderSidebar({
+                                   setEditingNoteId(n.id);
+                                   setEditingContent(n.content);
+                                 }}
+-                                className="btn-icon min-w-[32px] min-h-[32px]"
++                                className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
+                                 aria-label="Edit note"
+                               >
+                                 <Pencil className="w-3.5 h-3.5" />
+@@ -510,7 +510,7 @@ export function ReaderSidebar({
+                             <button
+                               type="button"
+                               onClick={() => onDeleteNote(n.id)}
+-                              className="btn-icon min-w-[32px] min-h-[32px]"
++                              className="btn-icon min-w-[44px] min-h-[44px] md:min-w-[32px] md:min-h-[32px]"
+                               aria-label="Delete note"
+                             >
+                               <Trash2 className="w-3.5 h-3.5" />
+diff --git a/frontend/src/reader/pdfEngine.ts b/frontend/src/reader/pdfEngine.ts
+index 8fe1872..d191441 100644
+--- a/frontend/src/reader/pdfEngine.ts
++++ b/frontend/src/reader/pdfEngine.ts
+@@ -33,7 +33,7 @@ export function openPdfStream(url: string, data?: ArrayBuffer) {
+     httpHeaders: token ? { Authorization: `Bearer ${token}` } : undefined,
+     disableAutoFetch: true,
+     disableStream: false,
+-    rangeChunkSize: 131072, // 128 KiB range chunks — fast on mobile & gentle on Drive API
++    rangeChunkSize: 524288, // Fewer round trips per page on high-latency mobile links
+     isEvalSupported: false,
+   });
+ }
+diff --git a/frontend/src/services/api.ts b/frontend/src/services/api.ts
+index d1a01e0..927f4eb 100644
+--- a/frontend/src/services/api.ts
++++ b/frontend/src/services/api.ts
+@@ -131,6 +131,7 @@ export const api = {
+       if (err instanceof ApiError && err.status === 401) {
+         setSessionToken('');
+         setCSRFToken('');
++        offline.forgetProfile();
+       }
+       throw err;
+     }
+diff --git a/frontend/src/styles/index.css b/frontend/src/styles/index.css
+index aaa5eee..3e51184 100644
+--- a/frontend/src/styles/index.css
++++ b/frontend/src/styles/index.css
+@@ -300,3 +300,29 @@
+   -ms-overflow-style: none;
+   scrollbar-width: none;
+ }
++
++/* Touch devices */
++button,
++a,
++select,
++input {
++  touch-action: manipulation;
++}
++@media (pointer: coarse) {
++  /* iOS zooms the page when a focused field is under 16px. */
++  input:not([type='range']),
++  select,
++  textarea {
++    font-size: 16px !important;
++  }
++  .btn-primary,
++  .btn-secondary,
++  .input-field,
++  .select-field {
++    min-height: 44px;
++  }
++  .btn-icon {
++    min-width: 44px;
++    min-height: 44px;
++  }
++}
+diff --git a/frontend/tailwind.config.js b/frontend/tailwind.config.js
+index ef11813..63c06dc 100644
+--- a/frontend/tailwind.config.js
++++ b/frontend/tailwind.config.js
+@@ -1,5 +1,7 @@
+ /** @type {import('tailwindcss').Config} */
+ export default {
++  // Stops hover styles sticking after a tap on touch screens.
++  future: { hoverOnlyWhenSupported: true },
+   content: ['./index.html', './src/**/*.{ts,tsx}'],
+   theme: {
+     colors: {
+diff --git a/render.yaml b/render.yaml
+index 3b5fdb1..207bbcc 100644
+--- a/render.yaml
++++ b/render.yaml
+@@ -73,6 +73,9 @@ services:
+       - path: /*
+         name: Referrer-Policy
+         value: strict-origin-when-cross-origin
++      - path: /assets/*
++        name: Cache-Control
++        value: public, max-age=31536000, immutable
+       - path: /sw.js
+         name: Cache-Control
+         value: no-cache
